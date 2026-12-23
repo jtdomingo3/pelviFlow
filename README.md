@@ -67,7 +67,7 @@ pelviFlow/
 
 ```powershell
 # Install dependencies (SDK-compatible versions)
-npx @expo/agent-cli install <package>
+npx expo install <package>
 
 # Run on Android emulator or connected USB device
 npx expo start --android
