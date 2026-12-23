@@ -134,6 +134,7 @@ export interface UserSettings {
   breathInhaleSec: number;
   breathExhaleSec: number;
   voiceCuesEnabled: boolean;
+  breathVoiceCuesEnabled: boolean;
   chimesEnabled: boolean;
   hapticsEnabled: boolean;
   reminderEnabled: boolean;

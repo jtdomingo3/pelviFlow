@@ -228,6 +228,12 @@ export const SettingsScreen: React.FC = () => {
             onValueChange={(v) => updateSettings({ voiceCuesEnabled: v })}
           />
           <SettingSwitch
+            label="Breath Voice Prompts (Inhale / Exhale)"
+            sub='Says "Inhale" before the inhale chime and "Exhale" before the exhale chime during every exercise'
+            value={settings.breathVoiceCuesEnabled}
+            onValueChange={(v) => updateSettings({ breathVoiceCuesEnabled: v })}
+          />
+          <SettingSwitch
             label="Soft Audio Chimes"
             sub="Bundled offline gentle bell tones"
             value={settings.chimesEnabled}

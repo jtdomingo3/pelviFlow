@@ -1,9 +1,14 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../theme/ThemeContext';
 import { Exercise } from '../types';
 import { Badge } from './ui';
+import {
+  buildExerciseSpeechSegments,
+  speakGuideSequence,
+  stopSpeech,
+} from '../services/audioService';
 
 interface FormTipsSheetProps {
   visible: boolean;
@@ -13,7 +18,35 @@ interface FormTipsSheetProps {
 
 export const FormTipsSheet: React.FC<FormTipsSheetProps> = ({ visible, exercise, onClose }) => {
   const { theme } = useTheme();
+  const [speaking, setSpeaking] = useState(false);
+
+  useEffect(() => {
+    if (!visible) {
+      stopSpeech();
+      setSpeaking(false);
+    }
+  }, [visible]);
+
+  useEffect(() => {
+    return () => {
+      stopSpeech();
+    };
+  }, []);
+
   if (!exercise) return null;
+
+  const toggleListen = () => {
+    if (speaking) {
+      stopSpeech();
+      setSpeaking(false);
+      return;
+    }
+    setSpeaking(true);
+    speakGuideSequence(buildExerciseSpeechSegments(exercise, 'all'), {
+      onDone: () => setSpeaking(false),
+      onStopped: () => setSpeaking(false),
+    });
+  };
 
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
@@ -41,6 +74,29 @@ export const FormTipsSheet: React.FC<FormTipsSheetProps> = ({ visible, exercise,
               <Text style={[styles.title, { color: theme.colors.text, marginTop: 8 }]}>
                 {exercise.name}
               </Text>
+              <Pressable
+                onPress={toggleListen}
+                style={[
+                  styles.listenChip,
+                  {
+                    backgroundColor: speaking ? theme.colors.flare : theme.colors.primary,
+                  },
+                ]}
+              >
+                <Ionicons
+                  name={speaking ? 'stop-circle-outline' : 'volume-high-outline'}
+                  size={15}
+                  color={speaking ? '#FFFFFF' : theme.colors.textOnPrimary}
+                />
+                <Text
+                  style={[
+                    styles.listenChipText,
+                    { color: speaking ? '#FFFFFF' : theme.colors.textOnPrimary },
+                  ]}
+                >
+                  {speaking ? 'Stop Reading' : 'Read Aloud'}
+                </Text>
+              </Pressable>
             </View>
             <Pressable onPress={onClose} hitSlop={10}>
               <Ionicons name="close-circle" size={28} color={theme.colors.textMuted} />
@@ -119,6 +175,17 @@ const styles = StyleSheet.create({
   handle: { width: 44, height: 4, borderRadius: 2 },
   header: { flexDirection: 'row', alignItems: 'flex-start', marginBottom: 14 },
   title: { fontSize: 20, fontWeight: '700' },
+  listenChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    marginTop: 10,
+  },
+  listenChipText: { fontSize: 12, fontWeight: '700' },
   section: { padding: 14, marginBottom: 12 },
   sectionHeader: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 },
   sectionTitle: { fontSize: 15, fontWeight: '700' },

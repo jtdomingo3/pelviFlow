@@ -9,6 +9,7 @@ import {
   createSnapshotFromTimer,
   formatTimeMMSS,
   getBreathPhase,
+  getExerciseBreathCue,
   getRepState,
   pauseTimer,
   resumeTimer,
@@ -268,4 +269,54 @@ test('Auto-pause on background/phone-call preserves pre_roll and active exercise
   assert.equal(afterLongCall.state.stage, 'active');
   assert.equal(afterLongCall.state.remainingMs, expectedRem);
   assert.equal(afterLongCall.events.length, 0);
+});
+
+test('getExerciseBreathCue aligns inhale/exhale TTS cues across hold and rep exercises', () => {
+  const phase1Queue = buildWorkoutQueue(ROUTINES['phase-1-daily'], {
+    week: 1,
+    settings: { defaultRestSec: 20 },
+    phase3Unlocked: false,
+    flareUpModeActive: false,
+  });
+
+  // Hold stretch uses custom cadence (4s inhale / 6s exhale)
+  const breathingItem = phase1Queue.find((q) => q.exercise.id === 'diaphragmatic-breathing')!;
+  const holdIn = getExerciseBreathCue(breathingItem, 1000, 4, 6);
+  assert.equal(holdIn.phase, 'inhale');
+  assert.equal(holdIn.cueText, 'Inhale');
+  assert.equal(holdIn.phaseKey, '0:inhale');
+
+  const holdEx = getExerciseBreathCue(breathingItem, 4500, 4, 6);
+  assert.equal(holdEx.phase, 'exhale');
+  assert.equal(holdEx.cueText, 'Exhale');
+  assert.equal(holdEx.phaseKey, '0:exhale');
+
+  // Reverse Kegels (Phase A = Release/Inhale 4s, Phase B = Neutral/Exhale 4s)
+  const rkItem = phase1Queue.find((q) => q.exercise.id === 'reverse-kegels')!;
+  assert.equal(getExerciseBreathCue(rkItem, 500, 4, 6).phase, 'inhale');
+  assert.equal(getExerciseBreathCue(rkItem, 4500, 4, 6).phase, 'exhale');
+
+  // Phase 3 Elevators (Phase A = Exhale lift 2s, Phase B = Inhale full drop 6s)
+  const phase3Queue = buildWorkoutQueue(ROUTINES['phase-3-daily'], {
+    week: 20,
+    settings: { defaultRestSec: 20 },
+    phase3Unlocked: true,
+    flareUpModeActive: false,
+  });
+  const elevators = phase3Queue.find((q) => q.exercise.id === 'contract-relax-elevators')!;
+  const elevA = getExerciseBreathCue(elevators, 500, 4, 6);
+  assert.equal(elevA.phase, 'exhale');
+  assert.equal(elevA.cueText, 'Exhale');
+  const elevB = getExerciseBreathCue(elevators, 3000, 4, 6);
+  assert.equal(elevB.phase, 'inhale');
+  assert.equal(elevB.cueText, 'Inhale');
+
+  // Quick Pulses (Phase A = 1s Crisp Pulse -> 'Exhale, pulse', Phase B = 4s Reset -> 'Inhale')
+  const pulses = phase3Queue.find((q) => q.exercise.id === 'quick-pulses-reset')!;
+  const pulseA = getExerciseBreathCue(pulses, 200, 4, 6);
+  assert.equal(pulseA.phase, 'exhale');
+  assert.equal(pulseA.cueText, 'Exhale, pulse');
+  const pulseB = getExerciseBreathCue(pulses, 2000, 4, 6);
+  assert.equal(pulseB.phase, 'inhale');
+  assert.equal(pulseB.cueText, 'Inhale');
 });

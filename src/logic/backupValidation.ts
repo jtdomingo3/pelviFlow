@@ -30,6 +30,7 @@ function isFiniteNumberInRange(val: unknown, min: number, max: number): val is n
 const BOOLEAN_SETTING_KEYS: (keyof UserSettings)[] = [
   'darkMode',
   'voiceCuesEnabled',
+  'breathVoiceCuesEnabled',
   'chimesEnabled',
   'hapticsEnabled',
   'reminderEnabled',

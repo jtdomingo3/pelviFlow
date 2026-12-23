@@ -26,7 +26,7 @@ import {
   createInitialTimerState,
   createSnapshotFromTimer,
   formatTimeMMSS,
-  getBreathPhase,
+  getExerciseBreathCue,
   getRepState,
   jumpToQueueIndex,
   pauseTimer,
@@ -39,6 +39,7 @@ import {
 import {
   playChime,
   playChimeThenSpeak,
+  speakCueThenChime,
   stopSpeech,
   triggerHaptic,
   unloadChimes,
@@ -84,7 +85,8 @@ export const WorkoutPlayerScreen: React.FC = () => {
   const startedAtRef = useRef<string>(
     initialSnapshotRef.current?.startedAt ?? new Date().toISOString()
   );
-  const lastBreathPhaseRef = useRef<'inhale' | 'exhale' | null>(null);
+  const lastBreathPhaseKeyRef = useRef<string | null>(null);
+  const introSuppressUntilMsRef = useRef<number>(0);
   const lastSnapshotSavedAtRef = useRef<number>(0);
   const allowExitRef = useRef(false);
 
@@ -92,18 +94,26 @@ export const WorkoutPlayerScreen: React.FC = () => {
   const audioFlagsRef = useRef({
     chimes: settings.chimesEnabled && !audioMuted,
     voice: settings.voiceCuesEnabled && !audioMuted,
+    breathVoice: settings.voiceCuesEnabled && settings.breathVoiceCuesEnabled && !audioMuted,
     haptics: settings.hapticsEnabled && !audioMuted,
   });
   useEffect(() => {
     audioFlagsRef.current = {
       chimes: settings.chimesEnabled && !audioMuted,
       voice: settings.voiceCuesEnabled && !audioMuted,
+      breathVoice: settings.voiceCuesEnabled && settings.breathVoiceCuesEnabled && !audioMuted,
       haptics: settings.hapticsEnabled && !audioMuted,
     };
     if (audioMuted) {
       stopSpeech();
     }
-  }, [settings.chimesEnabled, settings.voiceCuesEnabled, settings.hapticsEnabled, audioMuted]);
+  }, [
+    settings.chimesEnabled,
+    settings.voiceCuesEnabled,
+    settings.breathVoiceCuesEnabled,
+    settings.hapticsEnabled,
+    audioMuted,
+  ]);
 
   const routine = ROUTINES[activeRoutineId] ?? ROUTINES['phase-1-daily'];
 
@@ -183,6 +193,9 @@ export const WorkoutPlayerScreen: React.FC = () => {
             : ev.item.side === 'right'
             ? 'Right side.'
             : '';
+        // Give the exercise name announcement room so "Inhale"/"Exhale" never talks over it
+        introSuppressUntilMsRef.current = Date.now() + (voice ? 2600 : 400);
+        lastBreathPhaseKeyRef.current = null;
         playChimeThenSpeak('inhale', `${ev.item.exercise.shortName}. ${sideCue}`, chimes, voice);
       } else if (ev.type === 'COMPLETED') {
         triggerHaptic('success', haptics).catch(() => {});
@@ -351,27 +364,59 @@ export const WorkoutPlayerScreen: React.FC = () => {
   const currentItem = timer.queue[timer.currentIndex];
   const nextItem = timer.queue[timer.currentIndex + 1];
 
-  // Honor user's custom breath cadence on hold/breathing exercises; keep rep-synced ratios intact
-  const isHoldExercise = currentItem?.exercise.animationMode === 'hold';
-  const inhaleSec = isHoldExercise
-    ? settings.breathInhaleSec
-    : currentItem?.exercise.breathPattern.inhaleSec ?? settings.breathInhaleSec;
-  const exhaleSec = isHoldExercise
-    ? settings.breathExhaleSec
-    : currentItem?.exercise.breathPattern.exhaleSec ?? settings.breathExhaleSec;
-  const breath = getBreathPhase(timer.breathElapsedMs / 1000, inhaleSec, exhaleSec);
+  // Unified eyes-free breath cue calculator (synced for hold stretches AND rep exercises)
+  const breath = currentItem
+    ? getExerciseBreathCue(
+        currentItem,
+        timer.breathElapsedMs,
+        settings.breathInhaleSec,
+        settings.breathExhaleSec
+      )
+    : null;
+  const inhaleSec = breath?.inhaleSec ?? settings.breathInhaleSec;
+  const exhaleSec = breath?.exhaleSec ?? settings.breathExhaleSec;
+  const breathPhaseKey = breath?.phaseKey ?? null;
 
+  // Eyes-free audio guidance: TTS says "Inhale" -> inhale chime, then "Exhale" -> exhale chime
   useEffect(() => {
-    if (timer.stage !== 'active' || timer.isPaused) return;
-    if (lastBreathPhaseRef.current && lastBreathPhaseRef.current !== breath.phase) {
-      if (currentItem?.exercise.id === 'diaphragmatic-breathing') {
-        const { chimes, haptics } = audioFlagsRef.current;
-        playChime(breath.phase === 'inhale' ? 'inhale' : 'exhale', chimes).catch(() => {});
-        triggerHaptic('light', haptics).catch(() => {});
-      }
+    if (
+      timer.stage !== 'active' ||
+      timer.isPaused ||
+      tipsVisible ||
+      !breath ||
+      !currentItem ||
+      !breathPhaseKey
+    ) {
+      return;
     }
-    lastBreathPhaseRef.current = breath.phase;
-  }, [breath.phase, timer.stage, timer.isPaused, currentItem?.exercise.id]);
+    if (lastBreathPhaseKeyRef.current === breathPhaseKey) return;
+
+    const isFirstPhaseAfterStart = lastBreathPhaseKeyRef.current === null;
+    lastBreathPhaseKeyRef.current = breathPhaseKey;
+
+    // Avoid talking over the exercise title announcement right at start or 3-2-1 countdown ticks
+    if (isFirstPhaseAfterStart && Date.now() < introSuppressUntilMsRef.current) {
+      return;
+    }
+    if (timer.remainingSec <= 3) {
+      return;
+    }
+
+    const { chimes, breathVoice, haptics } = audioFlagsRef.current;
+    const chimeKey = breath.phase === 'inhale' ? 'inhale' : 'exhale';
+    const isShortPhase = breath.phaseDurationSec <= 1.5;
+
+    triggerHaptic('light', haptics).catch(() => {});
+    if (breathVoice) {
+      speakCueThenChime(breath.cueText, chimeKey, true, chimes, {
+        rate: isShortPhase ? 1.12 : 0.96,
+        fallbackDelayMs: isShortPhase ? 520 : 950,
+      });
+    } else if (chimes) {
+      playChime(chimeKey, true).catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [breathPhaseKey, timer.stage, timer.isPaused, timer.remainingSec, tipsVisible, currentItem?.queueIndex]);
 
   // Persist workout log automatically and clear crash-recovery snapshot on completion
   useEffect(() => {
@@ -440,7 +485,7 @@ export const WorkoutPlayerScreen: React.FC = () => {
     const next = skipRestOrSwitch(timerRef.current, Date.now());
     timerRef.current = next;
     setTimer(next);
-    lastBreathPhaseRef.current = null;
+    lastBreathPhaseKeyRef.current = null;
     const item = next.queue[next.currentIndex];
     if (next.stage === 'active' && item) {
       dispatchEvents([{ type: 'EXERCISE_START', item }]);
@@ -461,7 +506,7 @@ export const WorkoutPlayerScreen: React.FC = () => {
     const next = jumpToQueueIndex(timerRef.current, nextIndex, Date.now());
     timerRef.current = next;
     setTimer(next);
-    lastBreathPhaseRef.current = null;
+    lastBreathPhaseKeyRef.current = null;
     const item = next.queue[next.currentIndex];
     if (item) {
       dispatchEvents([{ type: 'EXERCISE_START', item }]);
@@ -507,7 +552,7 @@ export const WorkoutPlayerScreen: React.FC = () => {
               nowMs: Date.now(),
             });
             startedAtRef.current = new Date().toISOString();
-            lastBreathPhaseRef.current = null;
+            lastBreathPhaseKeyRef.current = null;
             timerRef.current = freshState;
             setWasGentleFallback(true);
             setHasSaved(false);
@@ -789,13 +834,15 @@ export const WorkoutPlayerScreen: React.FC = () => {
             />
 
             <View style={{ marginTop: 12, width: '100%' }}>
-              <BreathPacer
-                phase={breath.phase}
-                progress={breath.progress}
-                label={repInfo ? repInfo.label : breath.label}
-                inhaleSec={inhaleSec}
-                exhaleSec={exhaleSec}
-              />
+              {breath && (
+                <BreathPacer
+                  phase={breath.phase}
+                  progress={breath.progress}
+                  label={repInfo ? repInfo.label : breath.label}
+                  inhaleSec={inhaleSec}
+                  exhaleSec={exhaleSec}
+                />
+              )}
             </View>
 
             <View style={styles.timerRow}>

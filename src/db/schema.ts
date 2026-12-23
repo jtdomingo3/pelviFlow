@@ -89,6 +89,7 @@ export const DEFAULT_USER_SETTINGS = {
   breathInhaleSec: 4,
   breathExhaleSec: 6,
   voiceCuesEnabled: true,
+  breathVoiceCuesEnabled: true,
   chimesEnabled: true,
   hapticsEnabled: true,
   reminderEnabled: false,

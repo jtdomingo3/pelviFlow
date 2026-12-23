@@ -642,6 +642,96 @@ export function getRepState(
   };
 }
 
+/**
+ * Unified breath & rep-synced cue calculator for eyes-free audio guidance.
+ *
+ * Ensures spoken "Inhale" / "Exhale" cues and chimes stay 100% aligned with both:
+ *  - Hold stretches (custom inhale/exhale cadence from Settings)
+ *  - Dynamic rep exercises whose Phase A is exhale (e.g., Bridges, Dead Bug, Elevators, Quick Pulses)
+ *  - Dynamic rep exercises whose Phase A is inhale (e.g., Reverse Kegels, Cat-Cow, Pelvic Tilts)
+ */
+export function getExerciseBreathCue(
+  item: ActiveQueueItem,
+  breathElapsedMs: number,
+  customInhaleSec: number,
+  customExhaleSec: number
+): {
+  phase: 'inhale' | 'exhale';
+  progress: number;
+  secRemaining: number;
+  label: string;
+  cueText: string;
+  phaseKey: string;
+  phaseDurationSec: number;
+  inhaleSec: number;
+  exhaleSec: number;
+} {
+  const elapsedSec = Math.max(0, breathElapsedMs / 1000);
+
+  if (item.exercise.animationMode === 'hold') {
+    const inh = Math.max(2, customInhaleSec);
+    const exh = Math.max(2, customExhaleSec);
+    const cycle = inh + exh;
+    const cycleIndex = Math.floor(elapsedSec / cycle);
+    const b = getBreathPhase(elapsedSec, inh, exh);
+    return {
+      ...b,
+      cueText: b.phase === 'inhale' ? 'Inhale' : 'Exhale',
+      phaseKey: `${cycleIndex}:${b.phase}`,
+      phaseDurationSec: b.phase === 'inhale' ? inh : exh,
+      inhaleSec: inh,
+      exhaleSec: exh,
+    };
+  }
+
+  // Rep / breath_drop mode — derive exact phase order from repPhaseLabels[0]
+  const cycle = Math.max(2, item.repCycleSec);
+  const split = item.exercise.repPhaseSplit ?? 0.5;
+  const phaseADur = cycle * split;
+  const phaseBDur = Math.max(0.5, cycle - phaseADur);
+  const labels = item.exercise.repPhaseLabels ?? ['Release', 'Return'];
+  const firstLabelLower = labels[0].toLowerCase();
+  const phaseAIsExhale =
+    firstLabelLower.includes('exhale') ||
+    firstLabelLower.includes('pulse') ||
+    firstLabelLower.includes('lift');
+
+  const cycleIndex = Math.floor(elapsedSec / cycle);
+  const inCycle = elapsedSec % cycle;
+  const isPhaseA = inCycle < phaseADur;
+  const phase: 'inhale' | 'exhale' = isPhaseA
+    ? phaseAIsExhale
+      ? 'exhale'
+      : 'inhale'
+    : phaseAIsExhale
+    ? 'inhale'
+    : 'exhale';
+  const phaseDurationSec = isPhaseA ? phaseADur : phaseBDur;
+  const phaseProgress = isPhaseA
+    ? inCycle / Math.max(0.1, phaseADur)
+    : (inCycle - phaseADur) / Math.max(0.1, phaseBDur);
+  const secRemaining = Math.max(1, Math.ceil((isPhaseA ? phaseADur - inCycle : cycle - inCycle)));
+
+  const cueText =
+    firstLabelLower.includes('pulse') && isPhaseA
+      ? 'Exhale, pulse'
+      : phase === 'inhale'
+      ? 'Inhale'
+      : 'Exhale';
+
+  return {
+    phase,
+    progress: phaseProgress,
+    secRemaining,
+    label: isPhaseA ? labels[0] : labels[1],
+    cueText,
+    phaseKey: `${cycleIndex}:${isPhaseA ? 'A' : 'B'}:${phase}`,
+    phaseDurationSec,
+    inhaleSec: item.exercise.breathPattern.inhaleSec,
+    exhaleSec: item.exercise.breathPattern.exhaleSec,
+  };
+}
+
 export function formatTimeMMSS(totalSeconds: number): string {
   const s = Math.max(0, Math.floor(totalSeconds));
   const m = Math.floor(s / 60);

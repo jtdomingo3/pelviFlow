@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -15,6 +15,11 @@ import { EXERCISE_CATEGORIES, EXERCISE_LIST } from '../data/exercises';
 import { Exercise } from '../types';
 import { Badge, Card } from '../components/ui';
 import { ExerciseAnimator } from '../components/ExerciseAnimator';
+import {
+  buildExerciseSpeechSegments,
+  speakGuideSequence,
+  stopSpeech,
+} from '../services/audioService';
 
 export const LibraryScreen: React.FC = () => {
   const { theme } = useTheme();
@@ -22,6 +27,41 @@ export const LibraryScreen: React.FC = () => {
   const [category, setCategory] = useState<(typeof EXERCISE_CATEGORIES)[number]>('All');
   const [selected, setSelected] = useState<Exercise | null>(null);
   const [previewSide, setPreviewSide] = useState<'left' | 'right'>('left');
+  const [speakingSection, setSpeakingSection] = useState<'all' | 'howto' | 'avoid' | null>(null);
+
+  const stopReading = useCallback(() => {
+    stopSpeech();
+    setSpeakingSection(null);
+  }, []);
+
+  const toggleRead = useCallback(
+    (exercise: Exercise, section: 'all' | 'howto' | 'avoid') => {
+      if (speakingSection === section) {
+        stopReading();
+        return;
+      }
+      setSpeakingSection(section);
+      const segments = buildExerciseSpeechSegments(exercise, section);
+      speakGuideSequence(segments, {
+        onDone: () => setSpeakingSection(null),
+        onStopped: () => setSpeakingSection(null),
+      });
+    },
+    [speakingSection, stopReading]
+  );
+
+  // Stop narration when closing detail modal or leaving Library tab
+  useEffect(() => {
+    if (!selected) {
+      stopReading();
+    }
+  }, [selected, stopReading]);
+
+  useEffect(() => {
+    return () => {
+      stopSpeech();
+    };
+  }, []);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -194,6 +234,38 @@ export const LibraryScreen: React.FC = () => {
               </View>
               <Text style={[styles.detailName, { color: theme.colors.text }]}>{selected.name}</Text>
 
+              <Pressable
+                onPress={() => toggleRead(selected, 'all')}
+                style={[
+                  styles.listenBtn,
+                  {
+                    backgroundColor:
+                      speakingSection === 'all' ? theme.colors.flare : theme.colors.primary,
+                  },
+                ]}
+              >
+                <Ionicons
+                  name={speakingSection === 'all' ? 'stop-circle-outline' : 'volume-high-outline'}
+                  size={20}
+                  color={
+                    speakingSection === 'all' ? '#FFFFFF' : theme.colors.textOnPrimary
+                  }
+                />
+                <Text
+                  style={[
+                    styles.listenBtnText,
+                    {
+                      color:
+                        speakingSection === 'all' ? '#FFFFFF' : theme.colors.textOnPrimary,
+                    },
+                  ]}
+                >
+                  {speakingSection === 'all'
+                    ? 'Stop Reading Guide'
+                    : 'Listen to Full Guide (Audio TTS)'}
+                </Text>
+              </Pressable>
+
               {selected.unilateral && (
                 <View style={styles.sideToggleRow}>
                   {(['left', 'right'] as const).map((s) => {
@@ -256,9 +328,42 @@ export const LibraryScreen: React.FC = () => {
                   { backgroundColor: theme.colors.surfaceSage, borderRadius: theme.radius.lg },
                 ]}
               >
-                <Text style={[styles.tipHeading, { color: theme.colors.text }]}>
-                  How To (Step-by-Step)
-                </Text>
+                <View style={styles.tipHeaderRow}>
+                  <Text style={[styles.tipHeading, { color: theme.colors.text, marginBottom: 0 }]}>
+                    How To (Step-by-Step)
+                  </Text>
+                  <Pressable
+                    onPress={() => toggleRead(selected, 'howto')}
+                    style={[
+                      styles.miniListenBtn,
+                      {
+                        backgroundColor:
+                          speakingSection === 'howto'
+                            ? theme.colors.flare
+                            : theme.colors.surface,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name={speakingSection === 'howto' ? 'stop' : 'volume-high'}
+                      size={14}
+                      color={
+                        speakingSection === 'howto' ? '#FFFFFF' : theme.colors.primary
+                      }
+                    />
+                    <Text
+                      style={[
+                        styles.miniListenText,
+                        {
+                          color:
+                            speakingSection === 'howto' ? '#FFFFFF' : theme.colors.primary,
+                        },
+                      ]}
+                    >
+                      {speakingSection === 'howto' ? 'Stop' : 'Listen'}
+                    </Text>
+                  </Pressable>
+                </View>
                 {selected.howTo.map((step, i) => (
                   <Text key={i} style={[styles.tipLine, { color: theme.colors.text }]}>
                     {i + 1}. {step}
@@ -272,9 +377,42 @@ export const LibraryScreen: React.FC = () => {
                   { backgroundColor: theme.colors.flareSoft, borderRadius: theme.radius.lg },
                 ]}
               >
-                <Text style={[styles.tipHeading, { color: theme.colors.text }]}>
-                  What to Avoid
-                </Text>
+                <View style={styles.tipHeaderRow}>
+                  <Text style={[styles.tipHeading, { color: theme.colors.text, marginBottom: 0 }]}>
+                    What to Avoid
+                  </Text>
+                  <Pressable
+                    onPress={() => toggleRead(selected, 'avoid')}
+                    style={[
+                      styles.miniListenBtn,
+                      {
+                        backgroundColor:
+                          speakingSection === 'avoid'
+                            ? theme.colors.flare
+                            : theme.colors.surface,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name={speakingSection === 'avoid' ? 'stop' : 'volume-high'}
+                      size={14}
+                      color={
+                        speakingSection === 'avoid' ? '#FFFFFF' : theme.colors.flare
+                      }
+                    />
+                    <Text
+                      style={[
+                        styles.miniListenText,
+                        {
+                          color:
+                            speakingSection === 'avoid' ? '#FFFFFF' : theme.colors.flare,
+                        },
+                      ]}
+                    >
+                      {speakingSection === 'avoid' ? 'Stop' : 'Listen'}
+                    </Text>
+                  </Pressable>
+                </View>
                 {selected.avoid.map((item, i) => (
                   <Text key={i} style={[styles.tipLine, { color: theme.colors.text }]}>
                     • {item}
@@ -373,7 +511,33 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   sideToggleText: { fontSize: 12, fontWeight: '700' },
+  listenBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 12,
+    paddingHorizontal: 18,
+    borderRadius: 999,
+  },
+  listenBtnText: { fontSize: 14, fontWeight: '700' },
   tipBox: { padding: 16 },
+  tipHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+    gap: 10,
+  },
+  miniListenBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+  },
+  miniListenText: { fontSize: 11, fontWeight: '700' },
   tipHeading: { fontSize: 15, fontWeight: '700', marginBottom: 8 },
   tipLine: { fontSize: 14, lineHeight: 21, marginBottom: 6 },
 });
