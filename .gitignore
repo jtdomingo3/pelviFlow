@@ -41,3 +41,7 @@ yarn-error.*
 
 # typescript
 *.tsbuildinfo
+
+# local tooling / agent config (kept locally, not tracked in git)
+.claude/
+AGENTS.md
