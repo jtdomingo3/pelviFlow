@@ -20,6 +20,7 @@ import { todayDateString } from '../db/schema';
 interface DailyCheckInModalProps {
   visible: boolean;
   initialCheckIn?: DailyCheckIn | null;
+  completedRoutineLabel?: string | null;
   onClose: () => void;
   onSave: (entry: Omit<DailyCheckIn, 'id'>) => Promise<void>;
 }
@@ -27,6 +28,7 @@ interface DailyCheckInModalProps {
 export const DailyCheckInModal: React.FC<DailyCheckInModalProps> = ({
   visible,
   initialCheckIn,
+  completedRoutineLabel,
   onClose,
   onSave,
 }) => {
@@ -50,8 +52,14 @@ export const DailyCheckInModal: React.FC<DailyCheckInModalProps> = ({
     setEjaculatoryComfort(initialCheckIn?.ejaculatoryComfort ?? null);
     setSittingHours(initialCheckIn?.sittingHours ?? 6);
     setWalkMinutes(initialCheckIn?.walkMinutes ?? 20);
-    setNotes(initialCheckIn?.notes ?? '');
-  }, [visible, initialCheckIn]);
+    const baseNotes = initialCheckIn?.notes ?? '';
+    if (completedRoutineLabel && !baseNotes.includes(completedRoutineLabel)) {
+      const prefix = `Completed: ${completedRoutineLabel}`;
+      setNotes(baseNotes ? `${baseNotes}\n${prefix}` : prefix);
+    } else {
+      setNotes(baseNotes);
+    }
+  }, [visible, initialCheckIn, completedRoutineLabel]);
 
   const showFlareWarning = Math.max(pelvicPain, buttockPain) >= 5;
 
@@ -97,9 +105,13 @@ export const DailyCheckInModal: React.FC<DailyCheckInModalProps> = ({
           </View>
           <View style={styles.header}>
             <View>
-              <Text style={[styles.title, { color: theme.colors.text }]}>Daily Check-In</Text>
+              <Text style={[styles.title, { color: theme.colors.text }]}>
+                {completedRoutineLabel ? 'Quick Post-Workout Check-In' : 'Daily Check-In'}
+              </Text>
               <Text style={[styles.sub, { color: theme.colors.textMuted }]}>
-                30-second private log • Stored offline on device
+                {completedRoutineLabel
+                  ? `Pre-filled for ${completedRoutineLabel} • Takes under 15s`
+                  : '30-second private log • Stored offline on device'}
               </Text>
             </View>
             <Pressable onPress={onClose} hitSlop={10}>

@@ -16,6 +16,7 @@ import { useApp } from '../context/AppContext';
 import { useTheme } from '../theme/ThemeContext';
 import { AppButton, Card } from '../components/ui';
 import { scheduleDailyReminder } from '../services/notificationService';
+import { canUseBiometrics } from '../services/authService';
 import { exportJsonBackup, importJsonBackup } from '../db/database';
 import { shareJsonBackupFile } from '../services/exportService';
 
@@ -27,10 +28,15 @@ export const SettingsScreen: React.FC = () => {
   const [pinDraft, setPinDraft] = useState(settings.pinCode);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [restoreText, setRestoreText] = useState('');
+  const [bioStatus, setBioStatus] = useState<'checking' | 'ready' | 'unavailable'>('checking');
 
   useEffect(() => {
     setPinDraft(settings.pinCode);
   }, [settings.pinCode]);
+
+  useEffect(() => {
+    canUseBiometrics().then((ok) => setBioStatus(ok ? 'ready' : 'unavailable'));
+  }, []);
 
   const handleToggleReminder = async (val: boolean) => {
     const res = await scheduleDailyReminder(val, settings.reminderHour, settings.reminderMinute);
@@ -290,7 +296,13 @@ export const SettingsScreen: React.FC = () => {
           </Text>
           <SettingSwitch
             label="Fingerprint / PIN Lock on Launch"
-            sub="Protects your recovery journal locally"
+            sub={
+              bioStatus === 'ready'
+                ? 'Biometrics ready • Protects your recovery journal locally'
+                : bioStatus === 'unavailable'
+                ? 'No biometrics enrolled — set a 4-digit PIN below (or falls back cleanly)'
+                : 'Protects your recovery journal locally'
+            }
             value={settings.appLockEnabled}
             onValueChange={(v) => updateSettings({ appLockEnabled: v })}
           />
@@ -351,6 +363,14 @@ export const SettingsScreen: React.FC = () => {
               >
                 <Ionicons name="add" size={18} color={theme.colors.text} />
               </Pressable>
+              {settings.manualWeekOverride !== null && (
+                <Pressable
+                  onPress={() => updateSettings({ manualWeekOverride: null })}
+                  style={[styles.stepPillBtn, { backgroundColor: theme.colors.surfaceSage }]}
+                >
+                  <Text style={[styles.stepPillText, { color: theme.colors.primary }]}>Auto</Text>
+                </Pressable>
+              )}
             </View>
           </View>
         </Card>

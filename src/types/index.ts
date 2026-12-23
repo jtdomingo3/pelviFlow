@@ -178,11 +178,28 @@ export interface FlareUpStatus {
 }
 
 export type TimerStage =
+  | 'pre_roll'
   | 'ready'
   | 'active'
   | 'switch_sides'
   | 'rest'
   | 'completed';
+
+export interface SavedWorkoutSession {
+  routineId: string;
+  routineTitle: string;
+  currentIndex: number;
+  stage: Exclude<TimerStage, 'completed'>;
+  remainingMs: number;
+  segmentDurationMs: number;
+  activeElapsedMs: number;
+  totalElapsedMs: number;
+  breathElapsedMs: number;
+  wasGentleFallback: boolean;
+  startedAt: string;
+  savedAt: string;
+  week: number;
+}
 
 export interface ActiveQueueItem {
   queueIndex: number;

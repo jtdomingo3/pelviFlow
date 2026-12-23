@@ -18,7 +18,7 @@ import { WorkoutPlayerScreen } from '../screens/WorkoutPlayerScreen';
 
 export type RootStackParamList = {
   Tabs: undefined;
-  WorkoutPlayer: { routineId: string };
+  WorkoutPlayer: { routineId: string; resume?: boolean };
 };
 
 export type MainTabParamList = {

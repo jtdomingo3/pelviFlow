@@ -11,7 +11,8 @@
     "test": "npx --yes tsx src/logic/__tests__/progression.test.ts && npx --yes tsx src/logic/__tests__/timerEngine.test.ts",
     "generate:assets": "node scripts/generate-assets.js",
     "prebuild:android": "npx expo prebuild --platform android",
-    "build:apk": "powershell -ExecutionPolicy Bypass -File scripts/build-release-apk.ps1"
+    "build:apk": "powershell -ExecutionPolicy Bypass -File scripts/build-release-apk.ps1",
+    "lint": "expo lint"
   },
   "dependencies": {
     "@expo/vector-icons": "^14.1.0",
@@ -43,6 +44,8 @@
   "devDependencies": {
     "@babel/core": "^7.25.2",
     "@types/react": "~19.0.10",
+    "eslint": "^9.0.0",
+    "eslint-config-expo": "~9.2.0",
     "typescript": "~5.8.3"
   },
   "private": true

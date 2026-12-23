@@ -3,6 +3,7 @@ import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import { buildDoctorCsv, buildPeriodSummary } from '../logic/progression';
 import { DailyCheckIn, ProgramProgress, WorkoutLog } from '../types';
+import { withLockSuppression } from './lockGuard';
 
 function escapeHtml(raw: string): string {
   return String(raw ?? '')
@@ -19,11 +20,12 @@ export async function exportDoctorPdf(
   progress: ProgramProgress,
   today: string,
   days: 30 | 90 | 180
-): Promise<void> {
+): Promise<{ uri: string; shared: boolean }> {
   const s = buildPeriodSummary(logs, checkIns, today, days);
-  const recentRows = s.checkIns
-    .slice(-18)
-    .reverse()
+  const maxPdfRows = 180;
+  const rowsToShow = s.checkIns.slice(-maxPdfRows).reverse();
+  const truncatedCount = Math.max(0, s.checkIns.length - rowsToShow.length);
+  const recentRows = rowsToShow
     .map(
       (c) => `
       <tr>
@@ -81,7 +83,7 @@ export async function exportDoctorPdf(
         • Phase 3 (coordination) gate status: <strong>${progress.phase3Unlocked ? 'Unlocked' : 'Locked for safety'}</strong> (${progress.phase3UnlockReason})
       </div>
 
-      <h3 style="color:#1B4332; font-size: 15px; margin-bottom: 8px;">Recent Symptom Log (Latest 18 Entries)</h3>
+      <h3 style="color:#1B4332; font-size: 15px; margin-bottom: 8px;">Symptom Log (${rowsToShow.length}${truncatedCount > 0 ? ` latest of ${s.checkIns.length}` : ''} Entries)</h3>
       <table>
         <thead>
           <tr>
@@ -109,12 +111,15 @@ export async function exportDoctorPdf(
   const { uri } = await Print.printToFileAsync({ html });
   const canShare = await Sharing.isAvailableAsync();
   if (canShare) {
-    await Sharing.shareAsync(uri, {
-      mimeType: 'application/pdf',
-      dialogTitle: `Share PelviFlow ${days}-Day Doctor Report`,
-      UTI: 'com.adobe.pdf',
-    });
+    await withLockSuppression(() =>
+      Sharing.shareAsync(uri, {
+        mimeType: 'application/pdf',
+        dialogTitle: `Share PelviFlow ${days}-Day Doctor Report`,
+        UTI: 'com.adobe.pdf',
+      })
+    );
   }
+  return { uri, shared: canShare };
 }
 
 export async function exportDoctorCsv(
@@ -130,10 +135,12 @@ export async function exportDoctorCsv(
   });
   const canShare = await Sharing.isAvailableAsync();
   if (canShare) {
-    await Sharing.shareAsync(fileUri, {
-      mimeType: 'text/csv',
-      dialogTitle: `Share PelviFlow ${days}-Day CSV`,
-    });
+    await withLockSuppression(() =>
+      Sharing.shareAsync(fileUri, {
+        mimeType: 'text/csv',
+        dialogTitle: `Share PelviFlow ${days}-Day CSV`,
+      })
+    );
   }
   return fileUri;
 }
@@ -145,10 +152,12 @@ export async function shareJsonBackupFile(jsonString: string, today: string): Pr
   });
   const canShare = await Sharing.isAvailableAsync();
   if (canShare) {
-    await Sharing.shareAsync(fileUri, {
-      mimeType: 'application/json',
-      dialogTitle: 'Export PelviFlow Backup JSON',
-    });
+    await withLockSuppression(() =>
+      Sharing.shareAsync(fileUri, {
+        mimeType: 'application/json',
+        dialogTitle: 'Export PelviFlow Backup JSON',
+      })
+    );
   }
   return fileUri;
 }

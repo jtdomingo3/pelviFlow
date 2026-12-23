@@ -10,6 +10,14 @@ import {
   evaluatePhase3Gate,
   weekToPhase,
 } from '../progression';
+import { validateBackupPayload } from '../backupValidation';
+import {
+  BACKGROUND_LOCK_TIMEOUT_MS,
+  isLockSuppressed,
+  resetLockSuppressionForTest,
+  shouldRelockAfterBackground,
+  withLockSuppression,
+} from '../../services/lockGuard';
 import type { DailyCheckIn, WorkoutLog } from '../../types';
 
 function makeCheckIn(date: string, pelvicPain: number, buttockPain = 0, ejaculatedToday = false): DailyCheckIn {
@@ -169,4 +177,112 @@ test('Streak, completion rate, summary and CSV export behave accurately', () => 
   const csv = buildDoctorCsv(logs, checkIns, '2026-04-07', 30);
   assert.match(csv, /^Date,Workout_Completed,Routine,/);
   assert.match(csv, /2026-04-07,Yes,"Phase 1 Daily Release",2,1,No,4,4,6,25,/);
+});
+
+test('manualWeekOverride alone cannot bypass the 12-week Phase 3 safety gate', () => {
+  const lowPainLogs = [
+    '2026-04-01',
+    '2026-04-02',
+    '2026-04-03',
+    '2026-04-04',
+    '2026-04-05',
+    '2026-04-06',
+    '2026-04-07',
+  ].map((d) => makeCheckIn(d, 1, 0));
+
+  const gate = evaluatePhase3Gate(
+    { clinicianClearedPhase3: false, programStartDate: '2026-04-01', manualWeekOverride: 16 },
+    [],
+    lowPainLogs,
+    '2026-04-07'
+  );
+  assert.equal(gate.unlocked, false);
+  assert.equal(gate.weeksCompleted, 0);
+  assert.equal(gate.reason, 'locked');
+
+  // Completing 12 distinct logged weeks unlocks legitimately once pain <= 2
+  const twelveWeeksLogs = Array.from({ length: 12 }, (_, i) =>
+    makeLog(`2026-04-0${(i % 7) + 1}`, i + 1)
+  );
+  const gateWithLogs = evaluatePhase3Gate(
+    { clinicianClearedPhase3: false, programStartDate: '2026-04-01', manualWeekOverride: 16 },
+    twelveWeeksLogs,
+    lowPainLogs,
+    '2026-04-07'
+  );
+  assert.equal(gateWithLogs.unlocked, true);
+  assert.equal(gateWithLogs.reason, 'criteria_met');
+});
+
+test('validateBackupPayload rejects corrupt payloads and accepts valid backups', () => {
+  assert.throws(() => validateBackupPayload(null), /JSON object/);
+  assert.throws(() => validateBackupPayload({ app: 'OtherApp' }), /PelviFlow/);
+  assert.throws(
+    () =>
+      validateBackupPayload({
+        app: 'PelviFlow',
+        schemaVersion: 99,
+      }),
+    /schema version/
+  );
+  assert.throws(
+    () =>
+      validateBackupPayload({
+        app: 'PelviFlow',
+        schemaVersion: 2,
+        dailyCheckIns: [
+          {
+            date: '2026-04-07',
+            pelvicPain: 15,
+            buttockPain: 1,
+            libidoLevel: 3,
+          },
+        ],
+      }),
+    /pelvicPain/
+  );
+  assert.throws(
+    () =>
+      validateBackupPayload({
+        app: 'PelviFlow',
+        schemaVersion: 2,
+        settings: { pinCode: '12ab' },
+      }),
+    /pinCode/
+  );
+
+  const valid = validateBackupPayload({
+    app: 'PelviFlow',
+    schemaVersion: 2,
+    settings: { darkMode: true, defaultRestSec: 25, pinCode: '4821', unknownLegacyKey: 'ignored' },
+    workoutLogs: [makeLog('2026-04-07', 2)],
+    dailyCheckIns: [makeCheckIn('2026-04-07', 2, 1, false)],
+  });
+  assert.equal(valid.workoutLogs.length, 1);
+  assert.equal(valid.dailyCheckIns.length, 1);
+  assert.equal(valid.settings.darkMode, true);
+  assert.equal(valid.settings.pinCode, '4821');
+});
+
+test('Smart Background App Lock enforces 60s timeout and suppresses Share sheet re-locks', async () => {
+  resetLockSuppressionForTest();
+  const t0 = 5_000_000;
+
+  // Disabled lock never re-locks
+  assert.equal(shouldRelockAfterBackground(t0, t0 + 120_000, false, false), false);
+  // Under or equal to 60s stays unlocked
+  assert.equal(shouldRelockAfterBackground(t0, t0 + 30_000, true, false), false);
+  assert.equal(shouldRelockAfterBackground(t0, t0 + BACKGROUND_LOCK_TIMEOUT_MS, true, false), false);
+  // Over 60s locks
+  assert.equal(shouldRelockAfterBackground(t0, t0 + BACKGROUND_LOCK_TIMEOUT_MS + 1, true, false), true);
+  // Suppressed never locks even past 60s
+  assert.equal(shouldRelockAfterBackground(t0, t0 + 180_000, true, true), false);
+
+  // withLockSuppression stays active during async share sheet and grants brief post-return grace
+  await withLockSuppression(async () => {
+    assert.equal(isLockSuppressed(), true);
+  }, 1_500);
+  assert.equal(isLockSuppressed(), true);
+  assert.equal(isLockSuppressed(Date.now() + 2_000), false);
+  resetLockSuppressionForTest();
 });

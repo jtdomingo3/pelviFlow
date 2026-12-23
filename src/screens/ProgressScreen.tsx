@@ -16,7 +16,7 @@ import {
   computeCompletionRate,
 } from '../logic/progression';
 import { exportDoctorCsv, exportDoctorPdf } from '../services/exportService';
-import { MultiLineChart, WorkoutHeatmap } from '../components/TrendCharts';
+import { DualAxisTrendChart, MultiLineChart, WorkoutHeatmap } from '../components/TrendCharts';
 import { AppButton, Badge, Card } from '../components/ui';
 
 export const ProgressScreen: React.FC = () => {
@@ -81,7 +81,7 @@ export const ProgressScreen: React.FC = () => {
             </Text>
             <Text style={[styles.title, { color: theme.colors.text }]}>Progress</Text>
           </View>
-          <AppButton label="Log Today" size="sm" onPress={openCheckInModal} />
+          <AppButton label="Log Today" size="sm" onPress={() => openCheckInModal()} />
         </View>
 
         {/* Top KPI Grid */}
@@ -186,6 +186,17 @@ export const ProgressScreen: React.FC = () => {
             </View>
           </View>
         </Card>
+
+        {/* Pain vs. Function Dual-Trend Chart */}
+        <DualAxisTrendChart
+          title="Pain vs. Function Dual-Trend"
+          subtitle={`Last ${windowDays} days • Peak Pain (L: 0–10) vs Libido & Comfort (R: 1–5)`}
+          dates={chartDates}
+          pelvicPain={pelvicSeries}
+          buttockPain={buttockSeries}
+          libido={libidoSeries}
+          comfort={comfortSeries}
+        />
 
         {/* Trend Charts */}
         <MultiLineChart

@@ -1,4 +1,4 @@
-import { Audio } from 'expo-av';
+import { Audio, InterruptionModeAndroid, InterruptionModeIOS } from 'expo-av';
 import * as Haptics from 'expo-haptics';
 import * as Speech from 'expo-speech';
 
@@ -19,15 +19,36 @@ const CHIME_SOURCES: Record<ChimeKey, number> = {
   complete: require('../../assets/audio/complete.wav'),
 };
 
+const CHIME_DURATION_MS: Record<ChimeKey, number> = {
+  inhale: 680,
+  exhale: 820,
+  switch_side: 920,
+  rest_start: 1020,
+  tick: 220,
+  complete: 1620,
+};
+
 let audioConfigured = false;
+let lifecycleGeneration = 0;
+let speechTimeout: ReturnType<typeof setTimeout> | null = null;
 const activeSounds: Partial<Record<ChimeKey, Audio.Sound>> = {};
+
+function clearPendingSpeech(): void {
+  if (speechTimeout !== null) {
+    clearTimeout(speechTimeout);
+    speechTimeout = null;
+  }
+}
 
 export async function initAudioMode(): Promise<void> {
   if (audioConfigured) return;
   try {
     await Audio.setAudioModeAsync({
+      allowsRecordingIOS: false,
       playsInSilentModeIOS: true,
+      interruptionModeIOS: InterruptionModeIOS.MixWithOthers,
       shouldDuckAndroid: true,
+      interruptionModeAndroid: InterruptionModeAndroid.DuckOthers,
       staysActiveInBackground: false,
       playThroughEarpieceAndroid: false,
     });
@@ -39,24 +60,35 @@ export async function initAudioMode(): Promise<void> {
 
 export async function playChime(key: ChimeKey, enabled: boolean): Promise<void> {
   if (!enabled) return;
+  const gen = lifecycleGeneration;
   try {
     await initAudioMode();
+    if (gen !== lifecycleGeneration) return;
+
     let sound = activeSounds[key];
     if (!sound) {
       const created = await Audio.Sound.createAsync(CHIME_SOURCES[key], {
         shouldPlay: false,
         volume: 0.72,
       });
+      if (gen !== lifecycleGeneration) {
+        await created.sound.unloadAsync().catch(() => {});
+        return;
+      }
       sound = created.sound;
       activeSounds[key] = sound;
     }
-    await sound.replayAsync();
+
+    // Stop speech briefly so chime & voice never overlap
+    await sound.setPositionAsync(0).catch(() => {});
+    await sound.playAsync();
   } catch {
     // Graceful fallback if audio device unavailable
   }
 }
 
 export function speakCue(text: string, enabled: boolean): void {
+  clearPendingSpeech();
   if (!enabled || !text) return;
   try {
     Speech.stop();
@@ -70,7 +102,40 @@ export function speakCue(text: string, enabled: boolean): void {
   }
 }
 
+/**
+ * Sequences a gentle chime followed by a spoken voice cue so the two NEVER talk over each other.
+ * Respects mute toggles cleanly and cancels pending cues when stopped or muted.
+ */
+export function playChimeThenSpeak(
+  key: ChimeKey,
+  text: string,
+  chimeEnabled: boolean,
+  voiceEnabled: boolean
+): void {
+  clearPendingSpeech();
+  stopSpeech();
+
+  if (chimeEnabled) {
+    playChime(key, true).catch(() => {});
+  }
+
+  if (voiceEnabled && text) {
+    const gen = lifecycleGeneration;
+    const delayMs = chimeEnabled ? Math.min(900, CHIME_DURATION_MS[key]) : 0;
+    if (delayMs === 0) {
+      speakCue(text, true);
+    } else {
+      speechTimeout = setTimeout(() => {
+        speechTimeout = null;
+        if (gen !== lifecycleGeneration) return;
+        speakCue(text, true);
+      }, delayMs);
+    }
+  }
+}
+
 export function stopSpeech(): void {
+  clearPendingSpeech();
   try {
     Speech.stop();
   } catch {
@@ -99,13 +164,19 @@ export async function triggerHaptic(
 }
 
 export async function unloadChimes(): Promise<void> {
+  lifecycleGeneration += 1;
   stopSpeech();
   for (const key of Object.keys(activeSounds) as ChimeKey[]) {
-    try {
-      await activeSounds[key]?.unloadAsync();
-    } catch {
-      // ignore
-    }
+    const s = activeSounds[key];
     delete activeSounds[key];
+    if (s) {
+      try {
+        await s.stopAsync().catch(() => {});
+        await s.unloadAsync();
+      } catch {
+        // ignore
+      }
+    }
   }
+  audioConfigured = false;
 }

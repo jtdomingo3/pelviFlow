@@ -1,6 +1,8 @@
 /**
  * SQLite schema for PelviFlow (100% local, zero cloud dependency).
  */
+export const SCHEMA_VERSION = 2;
+
 export const SCHEMA_SQL = `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -54,6 +56,23 @@ CREATE TABLE IF NOT EXISTS program_progress (
   flare_up_mode_active INTEGER NOT NULL DEFAULT 0,
   flare_up_reason TEXT,
   last_updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS active_session_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  routine_id TEXT NOT NULL,
+  routine_title TEXT NOT NULL,
+  current_index INTEGER NOT NULL,
+  stage TEXT NOT NULL,
+  remaining_ms INTEGER NOT NULL,
+  segment_duration_ms INTEGER NOT NULL,
+  active_elapsed_ms INTEGER NOT NULL,
+  total_elapsed_ms INTEGER NOT NULL,
+  breath_elapsed_ms INTEGER NOT NULL,
+  was_gentle_fallback INTEGER NOT NULL DEFAULT 0,
+  started_at TEXT NOT NULL,
+  saved_at TEXT NOT NULL,
+  week INTEGER NOT NULL
 );
 `;
 

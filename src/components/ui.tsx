@@ -228,7 +228,9 @@ export const SteppedSlider: React.FC<{
                     color: selected
                       ? tone === 'accent'
                         ? '#1E2923'
-                        : '#FFFFFF'
+                        : tone === 'flare' && value >= 5
+                        ? '#FFFFFF'
+                        : theme.colors.textOnPrimary
                       : theme.colors.textSecondary,
                     fontWeight: selected ? '700' : '600',
                   },

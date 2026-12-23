@@ -1,6 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { AppState } from 'react-native';
 import {
   addWorkoutLog,
+  clearActiveSession,
+  getActiveSession,
   getDailyCheckIns,
   getProgramProgress,
   getSettings,
@@ -15,11 +18,13 @@ import {
   evaluateFlareUpStatus,
   evaluatePhase3Gate,
 } from '../logic/progression';
+import { scheduleDailyReminder } from '../services/notificationService';
 import {
   DailyCheckIn,
   FlareUpStatus,
   GateStatus,
   ProgramProgress,
+  SavedWorkoutSession,
   UserSettings,
   WorkoutLog,
 } from '../types';
@@ -35,12 +40,15 @@ interface AppContextValue {
   workoutLogs: WorkoutLog[];
   dailyCheckIns: DailyCheckIn[];
   todayCheckIn: DailyCheckIn | null;
+  activeSession: SavedWorkoutSession | null;
   streak: number;
   refreshAll: () => Promise<void>;
+  refreshActiveSession: () => Promise<void>;
+  discardActiveSession: () => Promise<void>;
   updateSettings: (partial: Partial<UserSettings>) => Promise<UserSettings>;
   recordWorkout: (log: Omit<WorkoutLog, 'id'>) => Promise<void>;
   saveCheckIn: (entry: Omit<DailyCheckIn, 'id'>) => Promise<void>;
-  openCheckInModal: () => void;
+  openCheckInModal: (completedRoutineLabel?: string) => void;
   wipeAllData: () => Promise<void>;
 }
 
@@ -84,8 +92,11 @@ const AppContext = createContext<AppContextValue>({
   workoutLogs: [],
   dailyCheckIns: [],
   todayCheckIn: null,
+  activeSession: null,
   streak: 0,
   refreshAll: async () => {},
+  refreshActiveSession: async () => {},
+  discardActiveSession: async () => {},
   updateSettings: async () => DEFAULT_USER_SETTINGS,
   recordWorkout: async () => {},
   saveCheckIn: async () => {},
@@ -100,32 +111,69 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [progress, setProgress] = useState<ProgramProgress>(defaultProgress);
   const [workoutLogs, setWorkoutLogs] = useState<WorkoutLog[]>([]);
   const [dailyCheckIns, setDailyCheckIns] = useState<DailyCheckIn[]>([]);
+  const [activeSession, setActiveSession] = useState<SavedWorkoutSession | null>(null);
   const [gateStatus, setGateStatus] = useState<GateStatus>(defaultGate);
   const [flareStatus, setFlareStatus] = useState<FlareUpStatus>(defaultFlare);
   const [checkInOpen, setCheckInOpen] = useState(false);
+  const [checkInRoutineLabel, setCheckInRoutineLabel] = useState<string | null>(null);
 
   const refreshAll = useCallback(async () => {
     const currentToday = todayDateString();
     setToday(currentToday);
-    const [s, logs, checkIns, prog] = await Promise.all([
+    const [s, logs, checkIns, prog, savedSession] = await Promise.all([
       getSettings(),
       getWorkoutLogs(),
       getDailyCheckIns(),
       getProgramProgress(),
+      getActiveSession(),
     ]);
+    const liveGate = evaluatePhase3Gate(s, logs, checkIns, currentToday);
+    const liveFlare = evaluateFlareUpStatus(checkIns, currentToday);
+
     setSettings(s);
     setWorkoutLogs(logs);
     setDailyCheckIns(checkIns);
-    setProgress(prog);
-    setGateStatus(evaluatePhase3Gate(s, logs, checkIns, currentToday));
-    setFlareStatus(evaluateFlareUpStatus(checkIns, currentToday));
+    setActiveSession(savedSession);
+    setProgress({
+      ...prog,
+      phase3Unlocked: liveGate.unlocked,
+      phase3UnlockReason: liveGate.reason,
+      flareUpModeActive: liveFlare.active,
+      flareUpReason: liveFlare.reason,
+    });
+    setGateStatus(liveGate);
+    setFlareStatus(liveFlare);
     setReady(true);
+  }, []);
+
+  const refreshActiveSession = useCallback(async () => {
+    try {
+      const saved = await getActiveSession();
+      setActiveSession(saved);
+    } catch {
+      // ignore transient DB read issues
+    }
+  }, []);
+
+  const discardActiveSession = useCallback(async () => {
+    await clearActiveSession();
+    setActiveSession(null);
   }, []);
 
   useEffect(() => {
     refreshAll().catch(() => {
       setReady(true);
     });
+  }, [refreshAll]);
+
+  // Re-evaluate date-dependent flare/gate/streak status when returning to foreground
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        refreshAll().catch(() => {});
+      }
+    });
+    return () => sub.remove();
   }, [refreshAll]);
 
   const updateSettings = useCallback(
@@ -154,9 +202,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const wipeAllData = useCallback(async () => {
+    await scheduleDailyReminder(false, 20, 0).catch(() => {});
     await resetAllData();
     await refreshAll();
   }, [refreshAll]);
+
+  const openCheckInModal = useCallback((completedRoutineLabel?: string) => {
+    setCheckInRoutineLabel(completedRoutineLabel ?? null);
+    setCheckInOpen(true);
+  }, []);
 
   const todayCheckIn = dailyCheckIns.find((c) => c.date === today) ?? null;
   const streak = computeWorkoutStreak(workoutLogs, today);
@@ -173,12 +227,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         workoutLogs,
         dailyCheckIns,
         todayCheckIn,
+        activeSession,
         streak,
         refreshAll,
+        refreshActiveSession,
+        discardActiveSession,
         updateSettings,
         recordWorkout,
         saveCheckIn,
-        openCheckInModal: () => setCheckInOpen(true),
+        openCheckInModal,
         wipeAllData,
       }}
     >
@@ -186,7 +243,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       <DailyCheckInModal
         visible={checkInOpen}
         initialCheckIn={todayCheckIn}
-        onClose={() => setCheckInOpen(false)}
+        completedRoutineLabel={checkInRoutineLabel}
+        onClose={() => {
+          setCheckInOpen(false);
+          setCheckInRoutineLabel(null);
+        }}
         onSave={saveCheckIn}
       />
     </AppContext.Provider>

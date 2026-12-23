@@ -20,7 +20,7 @@ import { RootStackParamList } from '../navigation/RootNavigator';
 export const ProgramScreen: React.FC = () => {
   const { theme } = useTheme();
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
-  const { progress, gateStatus } = useApp();
+  const { progress, gateStatus, flareStatus } = useApp();
   const [expanded, setExpanded] = useState<number>(progress.currentPhase);
 
   const toggleExpand = (phase: number) => {
@@ -147,6 +147,8 @@ export const ProgramScreen: React.FC = () => {
                   {routine.steps.map((step, i) => {
                     const ex = EXERCISES[step.exerciseId];
                     const gated = step.requiresCoordinationGate && isLocked;
+                    const flarePaused = flareStatus.active && ex.isStrengthening;
+                    const dimmed = gated || flarePaused;
                     return (
                       <View
                         key={`${step.exerciseId}-${i}`}
@@ -159,11 +161,15 @@ export const ProgramScreen: React.FC = () => {
                           <Text
                             style={[
                               styles.stepName,
-                              { color: gated ? theme.colors.textMuted : theme.colors.text },
+                              { color: dimmed ? theme.colors.textMuted : theme.colors.text },
                             ]}
                           >
                             {ex.shortName}
-                            {gated ? ' (Gate required)' : ''}
+                            {flarePaused
+                              ? ' (Paused — Flare-Up Mode)'
+                              : gated
+                              ? ' (Gate required)'
+                              : ''}
                           </Text>
                           <Text style={[styles.stepMeta, { color: theme.colors.textMuted }]}>
                             {step.sets} set{step.sets > 1 ? 's' : ''} ×{' '}
@@ -172,11 +178,23 @@ export const ProgramScreen: React.FC = () => {
                             {step.minWeek ? ` • W${step.minWeek}+` : ''}
                           </Text>
                         </View>
-                        {ex.isCoordination && (
+                        {(ex.isCoordination || flarePaused) && (
                           <Ionicons
-                            name={gated ? 'lock-closed-outline' : 'checkmark-circle-outline'}
+                            name={
+                              flarePaused
+                                ? 'pause-circle-outline'
+                                : gated
+                                ? 'lock-closed-outline'
+                                : 'checkmark-circle-outline'
+                            }
                             size={18}
-                            color={gated ? theme.colors.arrow : theme.colors.success}
+                            color={
+                              flarePaused
+                                ? theme.colors.flare
+                                : gated
+                                ? theme.colors.arrow
+                                : theme.colors.success
+                            }
                           />
                         )}
                       </View>

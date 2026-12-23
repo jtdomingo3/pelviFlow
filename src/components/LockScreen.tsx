@@ -21,12 +21,12 @@ export const LockScreen: React.FC<LockScreenProps> = ({ pinCode, discreetTitle, 
     canUseBiometrics().then((ok) => {
       setBioAvailable(ok);
       if (ok) {
-        authenticateBiometric().then((passed) => {
+        authenticateBiometric(discreetTitle).then((passed) => {
           if (passed) onUnlock();
         });
       }
     });
-  }, [onUnlock]);
+  }, [onUnlock, discreetTitle]);
 
   const handleDigit = (d: string) => {
     setError('');
@@ -46,7 +46,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({ pinCode, discreetTitle, 
   const handleDelete = () => setEntered((p) => p.slice(0, -1));
 
   const tryBio = async () => {
-    const ok = await authenticateBiometric();
+    const ok = await authenticateBiometric(discreetTitle);
     if (ok) onUnlock();
     else setError('Biometric authentication cancelled or unavailable.');
   };

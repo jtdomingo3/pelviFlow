@@ -44,6 +44,8 @@ export interface ExercisePoseConfig {
   haloBaseRadius: number;
   pelvicIndicatorCenter?: Pt;
   showElevatorMeter?: boolean;
+  showPulseWaves?: boolean;
+  guideLines?: { x1: number; y1: number; x2: number; y2: number; dashed?: boolean }[];
   poseA: FigurePose; // inhale / position A / gentle effort
   poseB: FigurePose; // exhale / position B / full drop
   arrows: FlowArrow[];
@@ -268,6 +270,7 @@ export const EXERCISE_POSES: Record<PoseId, ExercisePoseConfig> = {
     haloCenter: { x: 176, y: 136 },
     haloBaseRadius: 30,
     pelvicIndicatorCenter: { x: 168, y: 162 },
+    guideLines: [{ x1: 184, y1: 120, x2: 204, y2: 114, dashed: true }],
     poseA: {
       head: { x: 64, y: 147 },
       neck: { x: 78, y: 156 },
@@ -381,6 +384,10 @@ export const EXERCISE_POSES: Record<PoseId, ExercisePoseConfig> = {
     haloCenter: { x: 118, y: 148 },
     haloBaseRadius: 28,
     pelvicIndicatorCenter: { x: 116, y: 152 },
+    guideLines: [
+      { x1: 112, y1: 180, x2: 146, y2: 180, dashed: false },
+      { x1: 228, y1: 128, x2: 266, y2: 128, dashed: true },
+    ],
     poseA: {
       head: { x: 170, y: 74 },
       neck: { x: 156, y: 90 },
@@ -484,6 +491,7 @@ export const EXERCISE_POSES: Record<PoseId, ExercisePoseConfig> = {
     haloCenter: { x: 158, y: 156 },
     haloBaseRadius: 26,
     pelvicIndicatorCenter: { x: 164, y: 162 },
+    guideLines: [{ x1: 118, y1: 170, x2: 148, y2: 170, dashed: true }],
     poseA: {
       // Anterior tilt: subtle soft space beneath lower back
       head: { x: 66, y: 147 },
@@ -639,6 +647,7 @@ export const EXERCISE_POSES: Record<PoseId, ExercisePoseConfig> = {
     mat: true,
     haloCenter: { x: 158, y: 138 },
     haloBaseRadius: 28,
+    guideLines: [{ x1: 96, y1: 134, x2: 208, y2: 134, dashed: true }],
     poseA: {
       head: { x: 64, y: 147 },
       neck: { x: 80, y: 156 },
@@ -795,6 +804,7 @@ export const EXERCISE_POSES: Record<PoseId, ExercisePoseConfig> = {
     mat: true,
     haloCenter: { x: 158, y: 132 },
     haloBaseRadius: 28,
+    guideLines: [{ x1: 96, y1: 159, x2: 210, y2: 110, dashed: true }],
     poseA: {
       head: { x: 64, y: 147 },
       neck: { x: 80, y: 156 },
@@ -898,50 +908,54 @@ export const EXERCISE_POSES: Record<PoseId, ExercisePoseConfig> = {
     id: 'quick-pulses-reset',
     layout: 'side',
     mat: true,
-    pillows: [{ x: 48, y: 157, w: 42, h: 18, rx: 9 }],
-    haloCenter: { x: 164, y: 152 },
-    haloBaseRadius: 32,
-    pelvicIndicatorCenter: { x: 164, y: 158 },
+    // Distinct bolster-supported setup (vs flat planted knees + head pillow in 1:3 Elevators)
+    bolster: { cx: 204, cy: 162, rx: 22, ry: 13 },
+    haloCenter: { x: 162, y: 154 },
+    haloBaseRadius: 26,
+    pelvicIndicatorCenter: { x: 160, y: 158 },
     showElevatorMeter: true,
+    showPulseWaves: true,
     poseA: {
-      head: { x: 69, y: 145 },
-      neck: { x: 84, y: 154 },
-      shoulder: { x: 98, y: 158 },
-      spineMid: { x: 130, y: 164 },
-      bellyCenter: { x: 134, y: 150 },
+      // Crisp 1s gentle pulse with slight rib lift & palms resting lightly grounded
+      head: { x: 64, y: 153 },
+      neck: { x: 80, y: 158 },
+      shoulder: { x: 96, y: 160 },
+      spineMid: { x: 129, y: 164 },
+      bellyCenter: { x: 132, y: 151 },
       bellyRadius: 8,
-      hip: { x: 164, y: 162 },
-      backElbow: { x: 110, y: 148 },
-      backHand: { x: 132, y: 146 },
-      frontElbow: { x: 120, y: 166 },
-      frontHand: { x: 144, y: 168 },
-      backKnee: { x: 194, y: 112 },
-      backAnkle: { x: 222, y: 170 },
-      frontKnee: { x: 200, y: 116 },
-      frontAnkle: { x: 229, y: 172 },
+      hip: { x: 160, y: 160 },
+      backElbow: { x: 124, y: 165 },
+      backHand: { x: 156, y: 169 },
+      frontElbow: { x: 116, y: 147 },
+      frontHand: { x: 140, y: 149 },
+      backKnee: { x: 198, y: 134 },
+      backAnkle: { x: 242, y: 167 },
+      frontKnee: { x: 206, y: 139 },
+      frontAnkle: { x: 250, y: 170 },
       pelvicArcOffsetY: -12,
     },
     poseB: {
-      head: { x: 69, y: 145 },
-      neck: { x: 84, y: 154 },
-      shoulder: { x: 98, y: 158 },
-      spineMid: { x: 130, y: 162 },
-      bellyCenter: { x: 134, y: 141 },
-      bellyRadius: 14,
-      hip: { x: 164, y: 163 },
-      backElbow: { x: 110, y: 144 },
-      backHand: { x: 132, y: 139 },
-      frontElbow: { x: 120, y: 166 },
-      frontHand: { x: 144, y: 168 },
-      backKnee: { x: 194, y: 112 },
-      backAnkle: { x: 222, y: 170 },
-      frontKnee: { x: 200, y: 116 },
-      frontAnkle: { x: 229, y: 172 },
+      // Full 4s open reset — thighs melt heavy onto bolster, belly softens
+      head: { x: 64, y: 153 },
+      neck: { x: 80, y: 158 },
+      shoulder: { x: 96, y: 160 },
+      spineMid: { x: 129, y: 163 },
+      bellyCenter: { x: 132, y: 142 },
+      bellyRadius: 13,
+      hip: { x: 160, y: 164 },
+      backElbow: { x: 124, y: 165 },
+      backHand: { x: 156, y: 169 },
+      frontElbow: { x: 116, y: 143 },
+      frontHand: { x: 140, y: 141 },
+      backKnee: { x: 198, y: 136 },
+      backAnkle: { x: 242, y: 169 },
+      frontKnee: { x: 206, y: 141 },
+      frontAnkle: { x: 250, y: 172 },
       pelvicArcOffsetY: 14,
     },
     arrows: [
-      { d: 'M164 150 L164 132', headX: 164, headY: 130, headAngleDeg: -90 },
-      { d: 'M164 162 L164 176', headX: 164, headY: 178, headAngleDeg: 90 },
+      { d: 'M160 148 L160 124', headX: 160, headY: 122, headAngleDeg: -90 },
+      { d: 'M160 162 L160 177', headX: 160, headY: 179, headAngleDeg: 90 },
     ],
     captionA: '1s • Crisp gentle pulse',
     captionB: '4s • Complete open reset',

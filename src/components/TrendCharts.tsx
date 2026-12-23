@@ -178,6 +178,220 @@ export const MultiLineChart: React.FC<MultiLineChartProps> = ({
 };
 
 /**
+ * Dual-axis Pain vs. Function trend chart:
+ * Left axis (0-10) plots Pelvic/Buttock peak pain (lower is better).
+ * Right axis (1-5) plots Libido & Ejaculatory Comfort (higher is better).
+ */
+export const DualAxisTrendChart: React.FC<{
+  title: string;
+  subtitle?: string;
+  dates: string[];
+  pelvicPain: number[];
+  buttockPain: number[];
+  libido: number[];
+  comfort: (number | null)[];
+  height?: number;
+}> = ({ title, subtitle, dates, pelvicPain, buttockPain, libido, comfort, height = 192 }) => {
+  const { theme } = useTheme();
+  const width = 320;
+  const padL = 28;
+  const padR = 26;
+  const padT = 16;
+  const padB = 26;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+
+  const hasData = dates.length > 0;
+  const xFor = (idx: number) =>
+    dates.length <= 1 ? padL + plotW / 2 : padL + (idx / (dates.length - 1)) * plotW;
+  const yPain = (val: number) => padT + plotH - (Math.max(0, Math.min(10, val)) / 10) * plotH;
+  const yFunc = (val: number) => padT + plotH - ((Math.max(1, Math.min(5, val)) - 1) / 4) * plotH;
+
+  const peakPain = pelvicPain.map((p, i) => Math.max(p, buttockPain[i] ?? 0));
+  const painPts = peakPain.map((v, i) => ({ x: xFor(i), y: yPain(v) }));
+  const libidoPts = libido.map((v, i) => ({ x: xFor(i), y: yFunc(v) }));
+  const comfortPts: { x: number; y: number }[] = [];
+  comfort.forEach((v, i) => {
+    if (v !== null && v !== undefined) comfortPts.push({ x: xFor(i), y: yFunc(v) });
+  });
+
+  const toPointsStr = (pts: { x: number; y: number }[]) =>
+    pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+
+  return (
+    <View
+      style={[
+        styles.card,
+        {
+          backgroundColor: theme.colors.surface,
+          borderColor: theme.colors.border,
+          borderRadius: theme.radius.lg,
+        },
+      ]}
+    >
+      <View style={styles.header}>
+        <Text style={[styles.title, { color: theme.colors.text }]}>{title}</Text>
+        {subtitle ? (
+          <Text style={[styles.sub, { color: theme.colors.textMuted }]}>{subtitle}</Text>
+        ) : null}
+      </View>
+
+      {!hasData ? (
+        <View style={[styles.emptyBox, { backgroundColor: theme.colors.surfaceSoft }]}>
+          <Text style={[styles.emptyText, { color: theme.colors.textMuted }]}>
+            Log daily check-ins to compare pain drop against libido and ejaculatory comfort.
+          </Text>
+        </View>
+      ) : (
+        <Svg width="100%" height={height} viewBox={`0 0 ${width} ${height}`}>
+          {/* Horizontal grid ticks aligned for both axes */}
+          {[0, 0.5, 1].map((frac) => {
+            const y = padT + plotH - frac * plotH;
+            const leftVal = Math.round(frac * 10);
+            const rightVal = (1 + frac * 4).toFixed(0);
+            return (
+              <React.Fragment key={`dual-tick-${frac}`}>
+                <Line
+                  x1={padL}
+                  y1={y}
+                  x2={width - padR}
+                  y2={y}
+                  stroke={theme.colors.border}
+                  strokeWidth="1"
+                  strokeDasharray={frac === 0 ? undefined : '4 4'}
+                />
+                <SvgText
+                  x={padL - 5}
+                  y={y + 3.5}
+                  fill={theme.colors.chartPain}
+                  fontSize="9"
+                  textAnchor="end"
+                >
+                  {leftVal}
+                </SvgText>
+                <SvgText
+                  x={width - padR + 5}
+                  y={y + 3.5}
+                  fill={theme.colors.chartLibido}
+                  fontSize="9"
+                  textAnchor="start"
+                >
+                  {rightVal}
+                </SvgText>
+              </React.Fragment>
+            );
+          })}
+
+          {/* Shaded area under Peak Pain */}
+          {painPts.length > 1 && (
+            <Path
+              d={`M ${painPts[0].x} ${yPain(0)} ${painPts.map((p) => `L ${p.x} ${p.y}`).join(' ')} L ${painPts[painPts.length - 1].x} ${yPain(0)} Z`}
+              fill={theme.colors.chartPain}
+              opacity={0.09}
+            />
+          )}
+
+          {/* Peak Pain curve (solid terracotta) */}
+          {painPts.length > 1 ? (
+            <Polyline
+              points={toPointsStr(painPts)}
+              fill="none"
+              stroke={theme.colors.chartPain}
+              strokeWidth="2.6"
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          ) : null}
+          {painPts.length <= 24 &&
+            painPts.map((p, i) => (
+              <Circle key={`pp-${i}`} cx={p.x} cy={p.y} r="3" fill={theme.colors.chartPain} />
+            ))}
+
+          {/* Libido curve (solid forest/mint) */}
+          {libidoPts.length > 1 ? (
+            <Polyline
+              points={toPointsStr(libidoPts)}
+              fill="none"
+              stroke={theme.colors.chartLibido}
+              strokeWidth="2.2"
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          ) : null}
+          {libidoPts.length <= 24 &&
+            libidoPts.map((p, i) => (
+              <Circle key={`lb-${i}`} cx={p.x} cy={p.y} r="2.8" fill={theme.colors.chartLibido} />
+            ))}
+
+          {/* Ejaculatory Comfort curve (dashed amber) */}
+          {comfortPts.length > 1 ? (
+            <Polyline
+              points={toPointsStr(comfortPts)}
+              fill="none"
+              stroke={theme.colors.accent}
+              strokeWidth="2.2"
+              strokeDasharray="5 3"
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          ) : null}
+          {comfortPts.length <= 24 &&
+            comfortPts.map((p, i) => (
+              <Circle key={`cf-${i}`} cx={p.x} cy={p.y} r="2.8" fill={theme.colors.accent} />
+            ))}
+
+          {/* X-axis dates */}
+          <SvgText x={padL} y={height - 6} fill={theme.colors.textMuted} fontSize="9" textAnchor="start">
+            {dates[0].slice(5)}
+          </SvgText>
+          {dates.length > 2 && (
+            <SvgText
+              x={padL + plotW / 2}
+              y={height - 6}
+              fill={theme.colors.textMuted}
+              fontSize="9"
+              textAnchor="middle"
+            >
+              {dates[Math.floor(dates.length / 2)].slice(5)}
+            </SvgText>
+          )}
+          <SvgText
+            x={width - padR}
+            y={height - 6}
+            fill={theme.colors.textMuted}
+            fontSize="9"
+            textAnchor="end"
+          >
+            {dates[dates.length - 1].slice(5)}
+          </SvgText>
+        </Svg>
+      )}
+
+      <View style={styles.legend}>
+        <View style={styles.legendItem}>
+          <View style={[styles.legendDot, { backgroundColor: theme.colors.chartPain }]} />
+          <Text style={[styles.legendText, { color: theme.colors.textSecondary }]}>
+            Peak Pain (0–10 L)
+          </Text>
+        </View>
+        <View style={styles.legendItem}>
+          <View style={[styles.legendDot, { backgroundColor: theme.colors.chartLibido }]} />
+          <Text style={[styles.legendText, { color: theme.colors.textSecondary }]}>
+            Libido (1–5 R)
+          </Text>
+        </View>
+        <View style={styles.legendItem}>
+          <View style={[styles.legendDot, { backgroundColor: theme.colors.accent }]} />
+          <Text style={[styles.legendText, { color: theme.colors.textSecondary }]}>
+            Comfort (1–5 R, dashed)
+          </Text>
+        </View>
+      </View>
+    </View>
+  );
+};
+
+/**
  * 12-week compact workout adherence heatmap calendar.
  */
 export const WorkoutHeatmap: React.FC<{

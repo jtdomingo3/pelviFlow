@@ -2,39 +2,88 @@ import * as SQLite from 'expo-sqlite';
 import {
   DailyCheckIn,
   ProgramProgress,
+  SavedWorkoutSession,
   UserSettings,
   WorkoutLog,
 } from '../types';
-import { DEFAULT_USER_SETTINGS, SCHEMA_SQL, todayDateString } from './schema';
+import { DEFAULT_USER_SETTINGS, SCHEMA_SQL, SCHEMA_VERSION, todayDateString } from './schema';
 import {
   computeCurrentWeek,
   evaluateFlareUpStatus,
   evaluatePhase3Gate,
   weekToPhase,
 } from '../logic/progression';
+import { validateBackupPayload } from '../logic/backupValidation';
 
 const DB_NAME = 'pelviflow.db';
 
 let dbInstance: SQLite.SQLiteDatabase | null = null;
+let dbInitPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 
-export async function getDb(): Promise<SQLite.SQLiteDatabase> {
-  if (dbInstance) return dbInstance;
-  dbInstance = await SQLite.openDatabaseAsync(DB_NAME);
-  await dbInstance.execAsync(SCHEMA_SQL);
+async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
+  // Always ensure base schema exists first (idempotent IF NOT EXISTS)
+  await db.execAsync(SCHEMA_SQL);
+
+  const versionRow = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+  const currentVersion = versionRow?.user_version ?? 0;
+
+  if (currentVersion < SCHEMA_VERSION) {
+    // Future schema ALTER TABLE migrations belong here keyed by version
+    // v1 -> v2 introduces active_session_state (created idempotently by SCHEMA_SQL above)
+    await db.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+  }
 
   // Seed default program_progress row if missing
-  const existing = await dbInstance.getFirstAsync<{ id: number }>(
+  const existing = await db.getFirstAsync<{ id: number }>(
     'SELECT id FROM program_progress WHERE id = 1'
   );
   if (!existing) {
-    await dbInstance.runAsync(
-      `INSERT INTO program_progress (id, current_phase, current_week, phase3_unlocked, phase3_unlock_reason, flare_up_mode_active, flare_up_reason, last_updated_at)
-       VALUES (1, 1, 1, 0, 'locked', 0, NULL, ?)`,
+    await db.runAsync(
+      `INSERT INTO program_progress (
+        id, current_phase, current_week, phase3_unlocked,
+        phase3_unlock_reason, flare_up_mode_active, flare_up_reason, last_updated_at
+      ) VALUES (1, 1, 1, 0, 'locked', 0, NULL, ?)`,
       [new Date().toISOString()]
     );
   }
+}
 
-  return dbInstance;
+/**
+ * Serialized singleton DB opener so concurrent fresh-install calls never race
+ * against table creation or migrations.
+ */
+export async function getDb(): Promise<SQLite.SQLiteDatabase> {
+  if (dbInstance) return dbInstance;
+  if (dbInitPromise) return dbInitPromise;
+
+  dbInitPromise = (async () => {
+    try {
+      const db = await SQLite.openDatabaseAsync(DB_NAME);
+      await runMigrations(db);
+      dbInstance = db;
+      return db;
+    } catch (err) {
+      dbInitPromise = null;
+      throw err;
+    }
+  })();
+
+  return dbInitPromise;
+}
+
+async function runExclusive(
+  db: SQLite.SQLiteDatabase,
+  task: (txn: SQLite.SQLiteDatabase) => Promise<void>
+): Promise<void> {
+  if (typeof db.withExclusiveTransactionAsync === 'function') {
+    await db.withExclusiveTransactionAsync(async (txn) => {
+      await task(txn);
+    });
+  } else {
+    await db.withTransactionAsync(async () => {
+      await task(db);
+    });
+  }
 }
 
 export async function getSettings(): Promise<UserSettings> {
@@ -59,13 +108,15 @@ export async function getSettings(): Promise<UserSettings> {
 
 export async function saveSettings(partial: Partial<UserSettings>): Promise<UserSettings> {
   const db = await getDb();
-  for (const [key, val] of Object.entries(partial)) {
-    await db.runAsync(
-      `INSERT INTO user_settings (key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      [key, JSON.stringify(val)]
-    );
-  }
+  await runExclusive(db, async (txn) => {
+    for (const [key, val] of Object.entries(partial)) {
+      await txn.runAsync(
+        `INSERT INTO user_settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        [key, JSON.stringify(val)]
+      );
+    }
+  });
   const updated = await getSettings();
   await recomputeAndSaveProgress(updated);
   return updated;
@@ -200,6 +251,91 @@ export async function upsertDailyCheckIn(checkIn: Omit<DailyCheckIn, 'id'>): Pro
   await recomputeAndSaveProgress();
 }
 
+export async function getActiveSession(): Promise<SavedWorkoutSession | null> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{
+    routine_id: string;
+    routine_title: string;
+    current_index: number;
+    stage: string;
+    remaining_ms: number;
+    segment_duration_ms: number;
+    active_elapsed_ms: number;
+    total_elapsed_ms: number;
+    breath_elapsed_ms: number;
+    was_gentle_fallback: number;
+    started_at: string;
+    saved_at: string;
+    week: number;
+  }>('SELECT * FROM active_session_state WHERE id = 1');
+
+  if (!row) return null;
+  const validStages = new Set(['pre_roll', 'ready', 'active', 'switch_sides', 'rest']);
+  if (!validStages.has(row.stage)) return null;
+
+  return {
+    routineId: row.routine_id,
+    routineTitle: row.routine_title,
+    currentIndex: row.current_index,
+    stage: row.stage as SavedWorkoutSession['stage'],
+    remainingMs: row.remaining_ms,
+    segmentDurationMs: row.segment_duration_ms,
+    activeElapsedMs: row.active_elapsed_ms,
+    totalElapsedMs: row.total_elapsed_ms,
+    breathElapsedMs: row.breath_elapsed_ms,
+    wasGentleFallback: row.was_gentle_fallback === 1,
+    startedAt: row.started_at,
+    savedAt: row.saved_at,
+    week: row.week,
+  };
+}
+
+export async function saveActiveSession(session: SavedWorkoutSession): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(
+    `INSERT INTO active_session_state (
+      id, routine_id, routine_title, current_index, stage,
+      remaining_ms, segment_duration_ms, active_elapsed_ms,
+      total_elapsed_ms, breath_elapsed_ms, was_gentle_fallback,
+      started_at, saved_at, week
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      routine_id = excluded.routine_id,
+      routine_title = excluded.routine_title,
+      current_index = excluded.current_index,
+      stage = excluded.stage,
+      remaining_ms = excluded.remaining_ms,
+      segment_duration_ms = excluded.segment_duration_ms,
+      active_elapsed_ms = excluded.active_elapsed_ms,
+      total_elapsed_ms = excluded.total_elapsed_ms,
+      breath_elapsed_ms = excluded.breath_elapsed_ms,
+      was_gentle_fallback = excluded.was_gentle_fallback,
+      started_at = excluded.started_at,
+      saved_at = excluded.saved_at,
+      week = excluded.week`,
+    [
+      session.routineId,
+      session.routineTitle,
+      session.currentIndex,
+      session.stage,
+      Math.max(0, Math.round(session.remainingMs)),
+      Math.max(1000, Math.round(session.segmentDurationMs)),
+      Math.max(0, Math.round(session.activeElapsedMs)),
+      Math.max(0, Math.round(session.totalElapsedMs)),
+      Math.max(0, Math.round(session.breathElapsedMs)),
+      session.wasGentleFallback ? 1 : 0,
+      session.startedAt,
+      session.savedAt,
+      session.week,
+    ]
+  );
+}
+
+export async function clearActiveSession(): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('DELETE FROM active_session_state WHERE id = 1');
+}
+
 export async function getProgramProgress(): Promise<ProgramProgress> {
   const db = await getDb();
   const row = await db.getFirstAsync<{
@@ -289,7 +425,7 @@ export async function exportJsonBackup(): Promise<string> {
   return JSON.stringify(
     {
       app: 'PelviFlow',
-      schemaVersion: 1,
+      schemaVersion: SCHEMA_VERSION,
       exportedAt: new Date().toISOString(),
       settings,
       progress,
@@ -305,78 +441,83 @@ export async function importJsonBackup(jsonString: string): Promise<{
   workoutsImported: number;
   checkInsImported: number;
 }> {
-  const parsed = JSON.parse(jsonString);
-  if (!parsed || parsed.app !== 'PelviFlow') {
-    throw new Error('Invalid PelviFlow backup file.');
+  if (!jsonString || !jsonString.trim()) {
+    throw new Error('Paste a PelviFlow JSON backup before restoring.');
   }
+
+  let rawParsed: unknown;
+  try {
+    rawParsed = JSON.parse(jsonString);
+  } catch {
+    throw new Error('Backup text is not valid JSON.');
+  }
+
+  // Strictly validate entire payload BEFORE deleting any local data
+  const validated = validateBackupPayload(rawParsed);
 
   const db = await getDb();
   let workoutsImported = 0;
   let checkInsImported = 0;
 
-  await db.withTransactionAsync(async () => {
-    await db.execAsync('DELETE FROM workout_logs; DELETE FROM daily_checkins; DELETE FROM user_settings;');
+  await runExclusive(db, async (txn) => {
+    await txn.execAsync(
+      'DELETE FROM workout_logs; DELETE FROM daily_checkins; DELETE FROM user_settings; DELETE FROM active_session_state;'
+    );
 
-    if (parsed.settings && typeof parsed.settings === 'object') {
-      for (const [key, val] of Object.entries(parsed.settings as Partial<UserSettings>)) {
-        await db.runAsync(
-          `INSERT INTO user_settings (key, value) VALUES (?, ?)
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-          [key, JSON.stringify(val)]
-        );
-      }
+    for (const [key, val] of Object.entries(validated.settings)) {
+      await txn.runAsync(
+        `INSERT INTO user_settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        [key, JSON.stringify(val)]
+      );
     }
 
-    if (Array.isArray(parsed.workoutLogs)) {
-      for (const l of parsed.workoutLogs as WorkoutLog[]) {
-        await db.runAsync(
-          `INSERT INTO workout_logs (
-            date, started_at, completed_at, routine_id, routine_title,
-            phase, week, duration_sec, exercises_completed, total_exercises,
-            was_gentle_fallback, pain_after, notes
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            l.date,
-            l.startedAt,
-            l.completedAt,
-            l.routineId,
-            l.routineTitle,
-            l.phase,
-            l.week,
-            l.durationSec,
-            l.exercisesCompleted,
-            l.totalExercises,
-            l.wasGentleFallback ? 1 : 0,
-            l.painAfter ?? null,
-            l.notes ?? '',
-          ]
-        );
-        workoutsImported += 1;
-      }
+    for (const l of validated.workoutLogs) {
+      await txn.runAsync(
+        `INSERT INTO workout_logs (
+          date, started_at, completed_at, routine_id, routine_title,
+          phase, week, duration_sec, exercises_completed, total_exercises,
+          was_gentle_fallback, pain_after, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          l.date,
+          l.startedAt,
+          l.completedAt,
+          l.routineId,
+          l.routineTitle,
+          l.phase,
+          l.week,
+          l.durationSec,
+          l.exercisesCompleted,
+          l.totalExercises,
+          l.wasGentleFallback ? 1 : 0,
+          l.painAfter ?? null,
+          l.notes ?? '',
+        ]
+      );
+      workoutsImported += 1;
     }
 
-    if (Array.isArray(parsed.dailyCheckIns)) {
-      for (const c of parsed.dailyCheckIns as DailyCheckIn[]) {
-        await db.runAsync(
-          `INSERT OR REPLACE INTO daily_checkins (
-            date, pelvic_pain, buttock_pain, ejaculated_today,
-            libido_level, ejaculatory_comfort, sitting_hours, walk_minutes, notes, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            c.date,
-            c.pelvicPain,
-            c.buttockPain,
-            c.ejaculatedToday ? 1 : 0,
-            c.libidoLevel,
-            c.ejaculatoryComfort ?? null,
-            c.sittingHours ?? 6,
-            c.walkMinutes ?? 0,
-            c.notes ?? '',
-            c.updatedAt ?? new Date().toISOString(),
-          ]
-        );
-        checkInsImported += 1;
-      }
+    for (const c of validated.dailyCheckIns) {
+      await txn.runAsync(
+        `INSERT OR REPLACE INTO daily_checkins (
+          date, pelvic_pain, buttock_pain, ejaculated_today,
+          libido_level, ejaculatory_comfort, sitting_hours, walk_minutes, notes, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          c.date,
+          c.pelvicPain,
+          c.buttockPain,
+          c.ejaculatedToday ? 1 : 0,
+          c.libidoLevel,
+          c.ejaculatoryComfort ?? null,
+          c.sittingHours,
+          c.walkMinutes,
+          c.notes,
+          c.updatedAt,
+        ]
+      );
+      checkInsImported += 1;
     }
   });
 
@@ -386,8 +527,10 @@ export async function importJsonBackup(jsonString: string): Promise<{
 
 export async function resetAllData(): Promise<void> {
   const db = await getDb();
-  await db.execAsync(
-    'DELETE FROM workout_logs; DELETE FROM daily_checkins; DELETE FROM user_settings;'
-  );
+  await runExclusive(db, async (txn) => {
+    await txn.execAsync(
+      'DELETE FROM workout_logs; DELETE FROM daily_checkins; DELETE FROM user_settings; DELETE FROM active_session_state;'
+    );
+  });
   await recomputeAndSaveProgress({ ...DEFAULT_USER_SETTINGS, programStartDate: todayDateString() });
 }

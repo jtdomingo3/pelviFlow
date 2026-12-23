@@ -97,11 +97,13 @@ export const ExerciseAnimator: React.FC<ExerciseAnimatorProps> = ({
         ? Math.max(1.5, exhaleSec) * 1000
         : Math.max(1.2, repCycleSec * (1 - repPhaseSplit)) * 1000;
 
-    motion.value = 0;
+    // Align animation start directly with BreathPacer (Inhale 0 -> 1 -> Exhale)
+    // and getRepState (Phase A: lift/release durA -> Phase B: drop/return durB).
+    motion.value = 1;
     motion.value = withRepeat(
       withSequence(
-        withTiming(1, { duration: durB, easing: Easing.inOut(Easing.sin) }),
-        withTiming(0, { duration: durA, easing: Easing.inOut(Easing.sin) })
+        withTiming(0, { duration: durA, easing: Easing.inOut(Easing.sin) }),
+        withTiming(1, { duration: durB, easing: Easing.inOut(Easing.sin) })
       ),
       -1,
       false
@@ -134,12 +136,18 @@ export const ExerciseAnimator: React.FC<ExerciseAnimatorProps> = ({
   // Breathing Pacer Halo
   const haloProps = useAnimatedProps(() => ({
     r: interpolate(breathPulse.value, [0, 1], [config.haloBaseRadius * 0.72, config.haloBaseRadius * 1.48]),
-    opacity: interpolate(breathPulse.value, [0, 1], [0.16, 0.42]),
+    opacity: interpolate(breathPulse.value, [0, 1], [theme.isDark ? 0.24 : 0.16, theme.isDark ? 0.5 : 0.42]),
   }));
 
   const haloOuterProps = useAnimatedProps(() => ({
     r: interpolate(breathPulse.value, [0, 1], [config.haloBaseRadius * 1.0, config.haloBaseRadius * 1.88]),
-    opacity: interpolate(breathPulse.value, [0, 1], [0.06, 0.18]),
+    opacity: interpolate(breathPulse.value, [0, 1], [theme.isDark ? 0.1 : 0.06, theme.isDark ? 0.24 : 0.18]),
+  }));
+
+  // Concentric pulse ripple ring (distinct visual for Quick Pulses with Full Reset)
+  const pulseWaveProps = useAnimatedProps(() => ({
+    r: interpolate(motion.value, [0, 0.35, 1], [10, 26, 38]),
+    opacity: interpolate(motion.value, [0, 0.35, 1], [0.85, 0.45, 0.0]),
   }));
 
   // Head
@@ -173,7 +181,7 @@ export const ExerciseAnimator: React.FC<ExerciseAnimatorProps> = ({
     cy: lerp(poseA.bellyCenter.y, poseB.bellyCenter.y, motion.value),
     rx: lerp(poseA.bellyRadius * 1.15, poseB.bellyRadius * 1.15, motion.value),
     ry: lerp(poseA.bellyRadius * 0.72, poseB.bellyRadius * 0.72, motion.value),
-    opacity: interpolate(motion.value, [0, 1], [0.28, 0.14]),
+    opacity: interpolate(motion.value, [0, 1], [theme.isDark ? 0.36 : 0.28, theme.isDark ? 0.2 : 0.14]),
   }));
 
   // Back Arm
@@ -238,14 +246,18 @@ export const ExerciseAnimator: React.FC<ExerciseAnimatorProps> = ({
     cy: lerp(poseA.hip.y, poseB.hip.y, motion.value),
   }));
 
-  // Pelvic Floor Release / Lift Indicator Arc
+  // Pelvic Floor Release / Lift Indicator Arc (tracks hip delta cleanly)
   const pelvicArcProps = useAnimatedProps(() => {
     const offY = lerp(poseA.pelvicArcOffsetY, poseB.pelvicArcOffsetY, motion.value);
+    const dx = lerp(poseA.hip.x, poseB.hip.x, motion.value) - poseA.hip.x;
+    const dy = lerp(poseA.hip.y, poseB.hip.y, motion.value) - poseA.hip.y;
+    const cx = indicatorCenter.x + dx;
+    const cy = indicatorCenter.y + dy;
     const width = 26 + Math.max(0, offY) * 0.65;
     return {
-      d: `M ${indicatorCenter.x - width} ${indicatorCenter.y} Q ${indicatorCenter.x} ${indicatorCenter.y + offY * 1.6} ${indicatorCenter.x + width} ${indicatorCenter.y}`,
+      d: `M ${cx - width} ${cy} Q ${cx} ${cy + offY * 1.6} ${cx + width} ${cy}`,
       strokeWidth: 3.5,
-      opacity: 0.92,
+      opacity: 0.95,
     };
   });
 
@@ -374,7 +386,7 @@ export const ExerciseAnimator: React.FC<ExerciseAnimatorProps> = ({
 
           {/* Chair Prop (for Supported Deep Squat) */}
           {config.chair && (
-            <G stroke={theme.colors.textMuted} strokeWidth="3.5" strokeLinecap="round">
+            <G stroke={theme.colors.textSecondary} strokeWidth="3.5" strokeLinecap="round">
               {/* Backrest */}
               <Line
                 x1={config.chair.x}
@@ -396,7 +408,51 @@ export const ExerciseAnimator: React.FC<ExerciseAnimatorProps> = ({
                 x2={config.chair.x + config.chair.width - 4}
                 y2={config.chair.y}
               />
+              {/* Lower support brace */}
+              <Line
+                x1={config.chair.x}
+                y1={config.chair.seatY + 26}
+                x2={config.chair.x + config.chair.width - 4}
+                y2={config.chair.seatY + 26}
+                strokeWidth="2"
+              />
             </G>
+          )}
+
+          {/* Subtle alignment / range guide lines */}
+          {config.guideLines?.map((g, idx) => (
+            <Line
+              key={`guide-${idx}`}
+              x1={g.x1}
+              y1={g.y1}
+              x2={g.x2}
+              y2={g.y2}
+              stroke={theme.isDark ? theme.colors.textSecondary : theme.colors.borderStrong}
+              strokeWidth="1.6"
+              strokeDasharray={g.dashed !== false ? '4 4' : undefined}
+              opacity={0.78}
+            />
+          ))}
+
+          {/* Symmetrical top-down body frame hints (Butterfly shoulders, hips & feet) */}
+          {config.layout === 'symmetrical_supine' && (
+            <G stroke={theme.colors.figureBody} strokeLinecap="round">
+              <Line x1="138" y1="70" x2="182" y2="70" strokeWidth="14" />
+              <Line x1="145" y1="126" x2="175" y2="126" strokeWidth="15" />
+              <Ellipse cx="160" cy="171" rx="13" ry="6" fill={theme.colors.figureLimbBack} stroke="none" />
+            </G>
+          )}
+
+          {/* Quick-Pulse concentric ripple cue */}
+          {config.showPulseWaves && (
+            <AnimatedCircle
+              cx={indicatorCenter.x}
+              cy={indicatorCenter.y}
+              fill="none"
+              stroke={theme.colors.accent}
+              strokeWidth="2.2"
+              animatedProps={pulseWaveProps}
+            />
           )}
 
           {/* Breathing Pacer Halo */}

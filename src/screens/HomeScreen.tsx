@@ -23,7 +23,10 @@ export const HomeScreen: React.FC = () => {
   const {
     settings,
     progress,
+    gateStatus,
     flareStatus,
+    activeSession,
+    discardActiveSession,
     streak,
     todayCheckIn,
     openCheckInModal,
@@ -31,14 +34,15 @@ export const HomeScreen: React.FC = () => {
     today,
   } = useApp();
 
+  const phase3Unlocked = gateStatus.unlocked;
   const effectivePhase =
-    progress.currentPhase === 3 && !progress.phase3Unlocked ? 2 : progress.currentPhase;
+    progress.currentPhase === 3 && !phase3Unlocked ? 2 : progress.currentPhase;
   const activePhaseDef = PHASE_DEFINITIONS.find((p) => p.phase === effectivePhase)!;
   const todaysRoutine = ROUTINES[activePhaseDef.routineId];
   const completedToday = workoutLogs.some((l) => l.date === today);
 
-  const launchRoutine = (routineId: string) => {
-    navigation.navigate('WorkoutPlayer', { routineId });
+  const launchRoutine = (routineId: string, resume = false) => {
+    navigation.navigate('WorkoutPlayer', { routineId, resume });
   };
 
   return (
@@ -66,10 +70,45 @@ export const HomeScreen: React.FC = () => {
         <View style={styles.badgeRow}>
           <Badge label={`Phase ${effectivePhase} • Week ${progress.currentWeek} of 24`} tone="primary" />
           {completedToday && <Badge label="Done today" tone="sage" />}
-          {progress.currentPhase === 3 && !progress.phase3Unlocked && (
+          {progress.currentPhase === 3 && !phase3Unlocked && (
             <Badge label="Phase 3 Gated" tone="accent" />
           )}
         </View>
+
+        {/* CRASH RECOVERY / SESSION RESUME BANNER */}
+        {activeSession && (
+          <Card tone="accent" style={styles.flareCard}>
+            <View style={styles.flareTop}>
+              <View style={[styles.flareIcon, { backgroundColor: theme.colors.primary }]}>
+                <Ionicons name="refresh" size={18} color={theme.colors.textOnPrimary} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.flareTitle, { color: theme.colors.text }]}>
+                  Resume Unfinished Session
+                </Text>
+                <Text style={[styles.flareBody, { color: theme.colors.textSecondary }]}>
+                  {activeSession.routineTitle} •{' '}
+                  {Math.floor(activeSession.totalElapsedMs / 60000)}m elapsed
+                </Text>
+              </View>
+            </View>
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
+              <AppButton
+                label="Resume"
+                size="sm"
+                onPress={() => launchRoutine(activeSession.routineId, true)}
+                style={{ flex: 1 }}
+              />
+              <AppButton
+                label="Discard"
+                variant="ghost"
+                size="sm"
+                onPress={() => discardActiveSession()}
+                style={{ flex: 1 }}
+              />
+            </View>
+          </Card>
+        )}
 
         {/* AUTO-ADJUST FLARE-UP CARD */}
         {flareStatus.active && (
@@ -214,10 +253,10 @@ export const HomeScreen: React.FC = () => {
               </Text>
             </View>
             <AppButton
-              label={todayCheckIn ? 'Edit' : 'Log'}
+              label="Log Daily Check-In"
               variant={todayCheckIn ? 'secondary' : 'primary'}
               size="sm"
-              onPress={openCheckInModal}
+              onPress={() => openCheckInModal()}
             />
           </View>
         </Card>
@@ -235,7 +274,7 @@ export const HomeScreen: React.FC = () => {
                   Target: 20–30 min brisk walk today • Logged: {todayCheckIn?.walkMinutes ?? 0} min
                 </Text>
               </View>
-              <Pressable onPress={openCheckInModal}>
+              <Pressable onPress={() => openCheckInModal()}>
                 <Text style={{ color: theme.colors.primary, fontWeight: '700', fontSize: 13 }}>
                   Update
                 </Text>

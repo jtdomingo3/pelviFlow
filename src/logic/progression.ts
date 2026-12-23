@@ -83,18 +83,23 @@ export function computeRecentPainStats(
 }
 
 /**
- * Counts how many distinct weeks (starting at programStartDate) have been reached/completed.
+ * Counts how many weeks (1..24) have genuinely been completed via elapsed program time
+ * since `programStartDate` OR distinct logged workout weeks.
+ *
+ * Importantly, `manualWeekOverride` alone does NOT bypass the 12-week Phase 3 clinical gate.
  */
 export function computeWeeksCompleted(
   settings: Pick<UserSettings, 'programStartDate' | 'manualWeekOverride'>,
   workoutLogs: WorkoutLog[],
   today: string
 ): number {
-  const currentWeek = computeCurrentWeek(settings, today);
-  const elapsedWeeks = Math.max(0, currentWeek - 1);
-  if (workoutLogs.length === 0) return elapsedWeeks;
+  const elapsedCalendarDays = Math.max(0, daysBetween(settings.programStartDate, today));
+  const elapsedCalendarWeeks = Math.floor(elapsedCalendarDays / 7);
   const distinctLoggedWeeks = new Set(workoutLogs.map((l) => l.week)).size;
-  return Math.min(24, Math.max(elapsedWeeks, distinctLoggedWeeks >= 12 ? 12 : elapsedWeeks));
+  return Math.min(
+    24,
+    Math.max(elapsedCalendarWeeks, distinctLoggedWeeks >= 12 ? 12 : distinctLoggedWeeks)
+  );
 }
 
 /**

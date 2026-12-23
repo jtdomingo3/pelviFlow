@@ -3,11 +3,13 @@ import { resolveRoutineForWeek } from '../data/program';
 import {
   ActiveQueueItem,
   Routine,
+  SavedWorkoutSession,
   TimerStage,
   UserSettings,
 } from '../types';
 
 export const SIDE_SWITCH_DURATION_SEC = 5;
+export const PRE_ROLL_DURATION_SEC = 3;
 
 export interface BuildQueueOptions {
   week: number;
@@ -111,31 +113,149 @@ export interface TimerState {
   currentIndex: number;
   stage: TimerStage;
   remainingSec: number;
+  remainingMs: number;
+  segmentDurationMs: number;
+  segmentEndAtMs: number | null; // wall-clock anchor for drift-free countdown
+  lastTickAtMs: number;
   elapsedActiveSec: number;
+  activeElapsedMs: number;
   totalElapsedSec: number;
+  totalElapsedMs: number;
+  breathElapsedMs: number;
   isPaused: boolean;
 }
 
-export function createInitialTimerState(queue: ActiveQueueItem[]): TimerState {
+export interface CreateTimerOptions {
+  withPreRoll?: boolean;
+  preRollSec?: number;
+  nowMs?: number;
+}
+
+function syncDerivedSecs(state: Omit<TimerState, 'remainingSec' | 'elapsedActiveSec' | 'totalElapsedSec'>): TimerState {
+  return {
+    ...state,
+    remainingSec: state.stage === 'completed' ? 0 : Math.max(0, Math.ceil(state.remainingMs / 1000)),
+    elapsedActiveSec: Math.floor(state.activeElapsedMs / 1000),
+    totalElapsedSec: Math.floor(state.totalElapsedMs / 1000),
+  };
+}
+
+export function createInitialTimerState(
+  queue: ActiveQueueItem[],
+  options: CreateTimerOptions = {}
+): TimerState {
+  const nowMs = options.nowMs ?? Date.now();
   if (queue.length === 0) {
-    return {
+    return syncDerivedSecs({
       queue,
       currentIndex: 0,
       stage: 'completed',
-      remainingSec: 0,
-      elapsedActiveSec: 0,
-      totalElapsedSec: 0,
+      remainingMs: 0,
+      segmentDurationMs: 0,
+      segmentEndAtMs: null,
+      lastTickAtMs: nowMs,
+      activeElapsedMs: 0,
+      totalElapsedMs: 0,
+      breathElapsedMs: 0,
       isPaused: true,
-    };
+    });
   }
-  return {
+
+  if (options.withPreRoll) {
+    const preRollMs = Math.max(1, options.preRollSec ?? PRE_ROLL_DURATION_SEC) * 1000;
+    return syncDerivedSecs({
+      queue,
+      currentIndex: 0,
+      stage: 'pre_roll',
+      remainingMs: preRollMs,
+      segmentDurationMs: preRollMs,
+      segmentEndAtMs: nowMs + preRollMs,
+      lastTickAtMs: nowMs,
+      activeElapsedMs: 0,
+      totalElapsedMs: 0,
+      breathElapsedMs: 0,
+      isPaused: false,
+    });
+  }
+
+  const firstDurMs = queue[0].targetDurationSec * 1000;
+  return syncDerivedSecs({
     queue,
     currentIndex: 0,
     stage: 'active',
-    remainingSec: queue[0].targetDurationSec,
-    elapsedActiveSec: 0,
-    totalElapsedSec: 0,
+    remainingMs: firstDurMs,
+    segmentDurationMs: firstDurMs,
+    segmentEndAtMs: nowMs + firstDurMs,
+    lastTickAtMs: nowMs,
+    activeElapsedMs: 0,
+    totalElapsedMs: 0,
+    breathElapsedMs: 0,
     isPaused: false,
+  });
+}
+
+export function resumeTimerFromSnapshot(
+  queue: ActiveQueueItem[],
+  snapshot: SavedWorkoutSession,
+  nowMs: number = Date.now()
+): TimerState {
+  if (queue.length === 0) {
+    return createInitialTimerState([], { nowMs });
+  }
+  const safeIndex = Math.max(0, Math.min(queue.length - 1, snapshot.currentIndex));
+  const safeStage: TimerStage =
+    snapshot.stage === 'ready' ? 'active' : snapshot.stage;
+  const fallbackMs = queue[safeIndex].targetDurationSec * 1000;
+  const safeRemainingMs = Math.max(1000, snapshot.remainingMs || fallbackMs);
+  const safeSegmentDurMs = Math.max(safeRemainingMs, snapshot.segmentDurationMs || fallbackMs);
+
+  // Resume in paused state so user can get settled before hitting Play
+  return syncDerivedSecs({
+    queue,
+    currentIndex: safeIndex,
+    stage: safeStage,
+    remainingMs: safeRemainingMs,
+    segmentDurationMs: safeSegmentDurMs,
+    segmentEndAtMs: null,
+    lastTickAtMs: nowMs,
+    activeElapsedMs: Math.max(0, snapshot.activeElapsedMs),
+    totalElapsedMs: Math.max(0, snapshot.totalElapsedMs),
+    breathElapsedMs: Math.max(0, snapshot.breathElapsedMs),
+    isPaused: true,
+  });
+}
+
+export function createSnapshotFromTimer(
+  state: TimerState,
+  meta: {
+    routineId: string;
+    routineTitle: string;
+    week: number;
+    startedAt: string;
+    wasGentleFallback: boolean;
+    nowMs?: number;
+  }
+): SavedWorkoutSession | null {
+  if (state.stage === 'completed' || state.queue.length === 0) return null;
+  const nowMs = meta.nowMs ?? Date.now();
+  const effectiveRemainingMs =
+    !state.isPaused && state.segmentEndAtMs !== null
+      ? Math.max(0, state.segmentEndAtMs - nowMs)
+      : state.remainingMs;
+  return {
+    routineId: meta.routineId,
+    routineTitle: meta.routineTitle,
+    currentIndex: state.currentIndex,
+    stage: state.stage,
+    remainingMs: Math.round(effectiveRemainingMs),
+    segmentDurationMs: Math.round(state.segmentDurationMs),
+    activeElapsedMs: Math.round(state.activeElapsedMs),
+    totalElapsedMs: Math.round(state.totalElapsedMs),
+    breathElapsedMs: Math.round(state.breathElapsedMs),
+    wasGentleFallback: meta.wasGentleFallback,
+    startedAt: meta.startedAt,
+    savedAt: new Date(nowMs).toISOString(),
+    week: meta.week,
   };
 }
 
@@ -147,148 +267,324 @@ export type TimerEvent =
   | { type: 'COMPLETED' };
 
 /**
- * Pure 1-second tick reducer for the workout timer engine.
+ * Pauses the timer while preserving exact remaining milliseconds and breath phase.
+ */
+export function pauseTimer(state: TimerState, nowMs: number = Date.now()): TimerState {
+  if (state.isPaused || state.stage === 'completed' || state.stage === 'ready') {
+    return state;
+  }
+  const advanced = advanceTimerTo(state, nowMs).state;
+  if (advanced.stage === 'completed') return advanced;
+  const exactRemaining =
+    advanced.segmentEndAtMs !== null
+      ? Math.max(0, advanced.segmentEndAtMs - nowMs)
+      : advanced.remainingMs;
+
+  return syncDerivedSecs({
+    ...advanced,
+    remainingMs: exactRemaining,
+    segmentEndAtMs: null,
+    lastTickAtMs: nowMs,
+    isPaused: true,
+  });
+}
+
+/**
+ * Resumes from exact remaining milliseconds using a fresh wall-clock end timestamp.
+ */
+export function resumeTimer(state: TimerState, nowMs: number = Date.now()): TimerState {
+  if (!state.isPaused || state.stage === 'completed' || state.stage === 'ready') {
+    return state;
+  }
+  const remainingMs = Math.max(100, state.remainingMs);
+  return syncDerivedSecs({
+    ...state,
+    remainingMs,
+    segmentEndAtMs: nowMs + remainingMs,
+    lastTickAtMs: nowMs,
+    isPaused: false,
+  });
+}
+
+/**
+ * Drift-free wall-clock timer reducer.
+ * Computes remaining time from `segmentEndAtMs - nowMs` and cleanly advances
+ * through one or more segment transitions if the app briefly backgrounded.
+ */
+export function advanceTimerTo(
+  state: TimerState,
+  nowMs: number = Date.now()
+): { state: TimerState; events: TimerEvent[] } {
+  if (state.isPaused || state.stage === 'completed' || state.stage === 'ready') {
+    return { state, events: [] };
+  }
+
+  const endAt = state.segmentEndAtMs ?? state.lastTickAtMs + state.remainingMs;
+  const prevSec = Math.ceil(state.remainingMs / 1000);
+  const clampedNow = Math.max(state.lastTickAtMs, nowMs);
+  let remainingMs = endAt - clampedNow;
+  let activeElapsedMs = state.activeElapsedMs;
+  let totalElapsedMs = state.totalElapsedMs;
+  let breathElapsedMs = state.breathElapsedMs;
+  let stage: TimerStage = state.stage;
+  let currentIndex = state.currentIndex;
+  let segmentDurationMs = state.segmentDurationMs;
+  let segmentEndAtMs: number | null = endAt;
+  const events: TimerEvent[] = [];
+
+  // Still inside current segment
+  if (remainingMs > 0) {
+    const deltaMs = Math.max(0, clampedNow - state.lastTickAtMs);
+    if (stage !== 'pre_roll') {
+      totalElapsedMs += deltaMs;
+    }
+    if (stage === 'active') {
+      activeElapsedMs += deltaMs;
+      breathElapsedMs += deltaMs;
+    }
+    const nextSec = Math.ceil(remainingMs / 1000);
+    if (nextSec < prevSec && nextSec >= 1 && nextSec <= 3) {
+      events.push({ type: 'COUNTDOWN_TICK', remainingSec: nextSec });
+    }
+    return {
+      state: syncDerivedSecs({
+        queue: state.queue,
+        currentIndex,
+        stage,
+        remainingMs,
+        segmentDurationMs,
+        segmentEndAtMs,
+        lastTickAtMs: clampedNow,
+        activeElapsedMs,
+        totalElapsedMs,
+        breathElapsedMs,
+        isPaused: false,
+      }),
+      events,
+    };
+  }
+
+  // Segment finished — consume remaining time and walk through transitions deterministically
+  let cursorMs = state.lastTickAtMs;
+  let guard = 0;
+
+  while (remainingMs <= 0 && guard < 120) {
+    guard += 1;
+    const consumedMs = Math.max(0, segmentEndAtMs! - cursorMs);
+    if (stage !== 'pre_roll') {
+      totalElapsedMs += consumedMs;
+    }
+    if (stage === 'active') {
+      activeElapsedMs += consumedMs;
+      breathElapsedMs += consumedMs;
+    }
+    cursorMs = segmentEndAtMs!;
+
+    const currentItem = state.queue[currentIndex];
+    const nextItem = state.queue[currentIndex + 1];
+
+    if (stage === 'pre_roll') {
+      if (!currentItem) {
+        stage = 'completed';
+        remainingMs = 0;
+        segmentEndAtMs = null;
+        events.push({ type: 'COMPLETED' });
+        break;
+      }
+      stage = 'active';
+      segmentDurationMs = currentItem.targetDurationSec * 1000;
+      segmentEndAtMs = cursorMs + segmentDurationMs;
+      breathElapsedMs = 0;
+      events.push({ type: 'EXERCISE_START', item: currentItem });
+    } else if (stage === 'active') {
+      if (!nextItem) {
+        stage = 'completed';
+        remainingMs = 0;
+        segmentEndAtMs = null;
+        events.push({ type: 'COMPLETED' });
+        break;
+      }
+
+      // Unilateral auto-transition: Left -> 5s "Switch Sides" -> Right
+      if (
+        currentItem.exercise.id === nextItem.exercise.id &&
+        currentItem.setNumber === nextItem.setNumber &&
+        currentItem.side === 'left' &&
+        nextItem.side === 'right'
+      ) {
+        stage = 'switch_sides';
+        segmentDurationMs = SIDE_SWITCH_DURATION_SEC * 1000;
+        segmentEndAtMs = cursorMs + segmentDurationMs;
+        events.push({ type: 'SIDE_SWITCH_START', nextItem });
+      } else {
+        const restDurSec = Math.max(5, currentItem.restAfterSec);
+        stage = 'rest';
+        segmentDurationMs = restDurSec * 1000;
+        segmentEndAtMs = cursorMs + segmentDurationMs;
+        events.push({ type: 'REST_START', nextItem, durationSec: restDurSec });
+      }
+    } else {
+      // Leaving 'switch_sides' or 'rest' -> start next queue item
+      if (nextItem) {
+        currentIndex += 1;
+        stage = 'active';
+        segmentDurationMs = nextItem.targetDurationSec * 1000;
+        segmentEndAtMs = cursorMs + segmentDurationMs;
+        breathElapsedMs = 0;
+        events.push({ type: 'EXERCISE_START', item: nextItem });
+      } else {
+        stage = 'completed';
+        remainingMs = 0;
+        segmentEndAtMs = null;
+        events.push({ type: 'COMPLETED' });
+        break;
+      }
+    }
+
+    remainingMs = segmentEndAtMs - clampedNow;
+  }
+
+  if (stage !== 'completed' && remainingMs > 0) {
+    const trailingDelta = Math.max(0, clampedNow - cursorMs);
+    if (stage !== 'pre_roll') {
+      totalElapsedMs += trailingDelta;
+    }
+    if (stage === 'active') {
+      activeElapsedMs += trailingDelta;
+      breathElapsedMs += trailingDelta;
+    }
+  }
+
+  return {
+    state: syncDerivedSecs({
+      queue: state.queue,
+      currentIndex,
+      stage,
+      remainingMs: stage === 'completed' ? 0 : Math.max(0, remainingMs),
+      segmentDurationMs: stage === 'completed' ? 0 : segmentDurationMs,
+      segmentEndAtMs: stage === 'completed' ? null : segmentEndAtMs,
+      lastTickAtMs: clampedNow,
+      activeElapsedMs,
+      totalElapsedMs,
+      breathElapsedMs,
+      isPaused: stage === 'completed',
+    }),
+    events,
+  };
+}
+
+/**
+ * Backward-compatible 1-second tick reducer (delegates to wall-clock advanceTimerTo).
  */
 export function tickTimerState(state: TimerState): { state: TimerState; events: TimerEvent[] } {
   if (state.isPaused || state.stage === 'completed' || state.stage === 'ready') {
     return { state, events: [] };
   }
-
-  const events: TimerEvent[] = [];
-  const nextTotalElapsed = state.totalElapsedSec + 1;
-  const nextElapsedActive =
-    state.stage === 'active' ? state.elapsedActiveSec + 1 : state.elapsedActiveSec;
-
-  if (state.remainingSec > 1) {
-    const nextRem = state.remainingSec - 1;
-    if (nextRem <= 3) {
-      events.push({ type: 'COUNTDOWN_TICK', remainingSec: nextRem });
-    }
-    return {
-      state: {
-        ...state,
-        remainingSec: nextRem,
-        elapsedActiveSec: nextElapsedActive,
-        totalElapsedSec: nextTotalElapsed,
-      },
-      events,
-    };
-  }
-
-  // Current segment reached 0 -> transition!
-  const currentItem = state.queue[state.currentIndex];
-  const nextItem = state.queue[state.currentIndex + 1];
-
-  if (state.stage === 'active') {
-    if (!nextItem) {
-      events.push({ type: 'COMPLETED' });
-      return {
-        state: {
-          ...state,
-          stage: 'completed',
-          remainingSec: 0,
-          elapsedActiveSec: nextElapsedActive,
-          totalElapsedSec: nextTotalElapsed,
-          isPaused: true,
-        },
-        events,
-      };
-    }
-
-    // Unilateral auto-transition: Left -> 5s "Switch Sides" -> Right
-    if (
-      currentItem.exercise.id === nextItem.exercise.id &&
-      currentItem.setNumber === nextItem.setNumber &&
-      currentItem.side === 'left' &&
-      nextItem.side === 'right'
-    ) {
-      events.push({ type: 'SIDE_SWITCH_START', nextItem });
-      return {
-        state: {
-          ...state,
-          stage: 'switch_sides',
-          remainingSec: SIDE_SWITCH_DURATION_SEC,
-          elapsedActiveSec: nextElapsedActive,
-          totalElapsedSec: nextTotalElapsed,
-        },
-        events,
-      };
-    }
-
-    // Normal rest between sets/exercises
-    const restDur = Math.max(5, currentItem.restAfterSec);
-    events.push({ type: 'REST_START', nextItem, durationSec: restDur });
-    return {
-      state: {
-        ...state,
-        stage: 'rest',
-        remainingSec: restDur,
-        elapsedActiveSec: nextElapsedActive,
-        totalElapsedSec: nextTotalElapsed,
-      },
-      events,
-    };
-  }
-
-  // Leaving 'switch_sides' or 'rest' -> start next queue item
-  if (nextItem) {
-    events.push({ type: 'EXERCISE_START', item: nextItem });
-    return {
-      state: {
-        ...state,
-        currentIndex: state.currentIndex + 1,
-        stage: 'active',
-        remainingSec: nextItem.targetDurationSec,
-        elapsedActiveSec: nextElapsedActive,
-        totalElapsedSec: nextTotalElapsed,
-      },
-      events,
-    };
-  }
-
-  events.push({ type: 'COMPLETED' });
-  return {
-    state: {
+  const baseMs = state.lastTickAtMs ?? 0;
+  return advanceTimerTo(
+    {
       ...state,
-      stage: 'completed',
-      remainingSec: 0,
-      elapsedActiveSec: nextElapsedActive,
-      totalElapsedSec: nextTotalElapsed,
-      isPaused: true,
+      segmentEndAtMs: state.segmentEndAtMs ?? baseMs + state.remainingMs,
     },
-    events,
-  };
+    baseMs + 1000
+  );
 }
 
-export function skipRestOrSwitch(state: TimerState): TimerState {
+export function skipRestOrSwitch(
+  state: TimerState,
+  nowMs: number = state.lastTickAtMs
+): TimerState {
+  if (state.stage === 'pre_roll') {
+    const firstItem = state.queue[state.currentIndex];
+    if (!firstItem) {
+      return syncDerivedSecs({
+        ...state,
+        stage: 'completed',
+        remainingMs: 0,
+        segmentEndAtMs: null,
+        lastTickAtMs: nowMs,
+        isPaused: true,
+      });
+    }
+    const durMs = firstItem.targetDurationSec * 1000;
+    return syncDerivedSecs({
+      ...state,
+      stage: 'active',
+      remainingMs: durMs,
+      segmentDurationMs: durMs,
+      segmentEndAtMs: state.isPaused ? null : nowMs + durMs,
+      lastTickAtMs: nowMs,
+      breathElapsedMs: 0,
+    });
+  }
+
   if (state.stage !== 'rest' && state.stage !== 'switch_sides') return state;
   const nextItem = state.queue[state.currentIndex + 1];
   if (!nextItem) {
-    return { ...state, stage: 'completed', remainingSec: 0, isPaused: true };
+    return syncDerivedSecs({
+      ...state,
+      stage: 'completed',
+      remainingMs: 0,
+      segmentEndAtMs: null,
+      lastTickAtMs: nowMs,
+      isPaused: true,
+    });
   }
-  return {
+  const durMs = nextItem.targetDurationSec * 1000;
+  return syncDerivedSecs({
     ...state,
     currentIndex: state.currentIndex + 1,
     stage: 'active',
-    remainingSec: nextItem.targetDurationSec,
-  };
+    remainingMs: durMs,
+    segmentDurationMs: durMs,
+    segmentEndAtMs: state.isPaused ? null : nowMs + durMs,
+    lastTickAtMs: nowMs,
+    breathElapsedMs: 0,
+  });
 }
 
-export function addRestSeconds(state: TimerState, delta: number = 15): TimerState {
+export function addRestSeconds(
+  state: TimerState,
+  delta: number = 15,
+  nowMs: number = state.lastTickAtMs
+): TimerState {
   if (state.stage !== 'rest' && state.stage !== 'switch_sides') return state;
-  return { ...state, remainingSec: Math.max(1, state.remainingSec + delta) };
+  const deltaMs = delta * 1000;
+  const currentRem =
+    !state.isPaused && state.segmentEndAtMs !== null
+      ? Math.max(0, state.segmentEndAtMs - nowMs)
+      : state.remainingMs;
+  const nextRem = Math.max(1000, currentRem + deltaMs);
+  const nextDur = Math.max(nextRem, state.segmentDurationMs + (delta > 0 ? deltaMs : 0));
+
+  return syncDerivedSecs({
+    ...state,
+    remainingMs: nextRem,
+    segmentDurationMs: nextDur,
+    segmentEndAtMs: state.isPaused ? null : nowMs + nextRem,
+    lastTickAtMs: nowMs,
+  });
 }
 
-export function jumpToQueueIndex(state: TimerState, nextIndex: number): TimerState {
+export function jumpToQueueIndex(
+  state: TimerState,
+  nextIndex: number,
+  nowMs: number = state.lastTickAtMs
+): TimerState {
   const clamped = Math.max(0, Math.min(state.queue.length - 1, nextIndex));
   const item = state.queue[clamped];
   if (!item) return state;
-  return {
+  const durMs = item.targetDurationSec * 1000;
+  return syncDerivedSecs({
     ...state,
     currentIndex: clamped,
     stage: 'active',
-    remainingSec: item.targetDurationSec,
-  };
+    remainingMs: durMs,
+    segmentDurationMs: durMs,
+    segmentEndAtMs: state.isPaused ? null : nowMs + durMs,
+    lastTickAtMs: nowMs,
+    breathElapsedMs: 0,
+  });
 }
 
 /**

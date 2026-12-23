@@ -4,6 +4,7 @@
     "slug": "pelviflow",
     "version": "1.0.0",
     "orientation": "portrait",
+    "primaryColor": "#1B4332",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
@@ -22,6 +23,7 @@
     "android": {
       "package": "com.pelviflow.app",
       "versionCode": 1,
+      "allowBackup": false,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#1B4332"

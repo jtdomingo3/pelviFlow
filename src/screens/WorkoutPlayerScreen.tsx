@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
+  AppState,
+  BackHandler,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -14,21 +16,29 @@ import { RouteProp, useNavigation, useRoute } from '@react-navigation/native';
 import { useApp } from '../context/AppContext';
 import { useTheme } from '../theme/ThemeContext';
 import { ROUTINES } from '../data/program';
+import { clearActiveSession, saveActiveSession } from '../db/database';
 import {
+  PRE_ROLL_DURATION_SEC,
+  SIDE_SWITCH_DURATION_SEC,
   addRestSeconds,
+  advanceTimerTo,
   buildWorkoutQueue,
   createInitialTimerState,
+  createSnapshotFromTimer,
   formatTimeMMSS,
   getBreathPhase,
   getRepState,
   jumpToQueueIndex,
+  pauseTimer,
+  resumeTimer,
+  resumeTimerFromSnapshot,
   skipRestOrSwitch,
-  tickTimerState,
+  TimerEvent,
   TimerState,
 } from '../logic/timerEngine';
 import {
   playChime,
-  speakCue,
+  playChimeThenSpeak,
   stopSpeech,
   triggerHaptic,
   unloadChimes,
@@ -41,114 +51,305 @@ import { AppButton, Badge, Card } from '../components/ui';
 import { RootStackParamList } from '../navigation/RootNavigator';
 
 const WAKE_TAG = 'pelviflow-workout-player';
+const SNAPSHOT_SAVE_INTERVAL_MS = 5000;
 
 export const WorkoutPlayerScreen: React.FC = () => {
   const { theme } = useTheme();
   const navigation = useNavigation();
   const route = useRoute<RouteProp<RootStackParamList, 'WorkoutPlayer'>>();
-  const { settings, progress, recordWorkout, openCheckInModal, today } = useApp();
+  const {
+    settings,
+    progress,
+    gateStatus,
+    flareStatus,
+    activeSession,
+    refreshActiveSession,
+    recordWorkout,
+    openCheckInModal,
+    today,
+  } = useApp();
+
+  const shouldResumeRef = useRef(
+    Boolean(route.params.resume && activeSession && activeSession.routineId === route.params.routineId)
+  );
+  const initialSnapshotRef = useRef(shouldResumeRef.current ? activeSession : null);
 
   const [activeRoutineId, setActiveRoutineId] = useState(route.params.routineId);
-  const [wasGentleFallback, setWasGentleFallback] = useState(false);
+  const [wasGentleFallback, setWasGentleFallback] = useState(
+    initialSnapshotRef.current?.wasGentleFallback ?? false
+  );
   const [audioMuted, setAudioMuted] = useState(false);
   const [tipsVisible, setTipsVisible] = useState(false);
   const [hasSaved, setHasSaved] = useState(false);
-  const startedAtRef = useRef<string>(new Date().toISOString());
+  const startedAtRef = useRef<string>(
+    initialSnapshotRef.current?.startedAt ?? new Date().toISOString()
+  );
   const lastBreathPhaseRef = useRef<'inhale' | 'exhale' | null>(null);
+  const lastSnapshotSavedAtRef = useRef<number>(0);
+  const allowExitRef = useRef(false);
+
+  // Live audio preference refs so timers & callbacks always respect Mute immediately
+  const audioFlagsRef = useRef({
+    chimes: settings.chimesEnabled && !audioMuted,
+    voice: settings.voiceCuesEnabled && !audioMuted,
+    haptics: settings.hapticsEnabled && !audioMuted,
+  });
+  useEffect(() => {
+    audioFlagsRef.current = {
+      chimes: settings.chimesEnabled && !audioMuted,
+      voice: settings.voiceCuesEnabled && !audioMuted,
+      haptics: settings.hapticsEnabled && !audioMuted,
+    };
+    if (audioMuted) {
+      stopSpeech();
+    }
+  }, [settings.chimesEnabled, settings.voiceCuesEnabled, settings.hapticsEnabled, audioMuted]);
 
   const routine = ROUTINES[activeRoutineId] ?? ROUTINES['phase-1-daily'];
 
-  const queue = useMemo(
-    () =>
-      buildWorkoutQueue(routine, {
+  // Freeze queue settings per routine switch so background context updates never wipe a running session
+  const buildQueueForRoutine = useCallback(
+    (routineId: string) => {
+      const targetRoutine = ROUTINES[routineId] ?? ROUTINES['phase-1-daily'];
+      return buildWorkoutQueue(targetRoutine, {
         week: progress.currentWeek,
         settings: { defaultRestSec: settings.defaultRestSec },
-        phase3Unlocked: progress.phase3Unlocked,
-        flareUpModeActive: progress.flareUpModeActive,
-      }),
-    [routine, progress.currentWeek, progress.phase3Unlocked, progress.flareUpModeActive, settings.defaultRestSec]
+        phase3Unlocked: gateStatus.unlocked,
+        flareUpModeActive: flareStatus.active,
+      });
+    },
+    [progress.currentWeek, settings.defaultRestSec, gateStatus.unlocked, flareStatus.active]
   );
 
-  const [timer, setTimer] = useState<TimerState>(() => createInitialTimerState(queue));
+  const [timer, setTimer] = useState<TimerState>(() => {
+    const initialQueue = buildQueueForRoutine(route.params.routineId);
+    if (initialSnapshotRef.current) {
+      return resumeTimerFromSnapshot(initialQueue, initialSnapshotRef.current, Date.now());
+    }
+    return createInitialTimerState(initialQueue, {
+      withPreRoll: true,
+      preRollSec: PRE_ROLL_DURATION_SEC,
+      nowMs: Date.now(),
+    });
+  });
+
   const timerRef = useRef<TimerState>(timer);
   useEffect(() => {
     timerRef.current = timer;
   }, [timer]);
 
-  // Reset timer if user switches to Gentle Mode fallback or queue updates
-  useEffect(() => {
-    const fresh = createInitialTimerState(queue);
-    timerRef.current = fresh;
-    setTimer(fresh);
-    lastBreathPhaseRef.current = null;
-  }, [queue]);
+  const persistSnapshot = useCallback(
+    (state: TimerState, routineId = activeRoutineId, gentle = wasGentleFallback, force = false) => {
+      const now = Date.now();
+      if (!force && now - lastSnapshotSavedAtRef.current < SNAPSHOT_SAVE_INTERVAL_MS) return;
+      const targetRoutine = ROUTINES[routineId] ?? ROUTINES['phase-1-daily'];
+      const snap = createSnapshotFromTimer(state, {
+        routineId: targetRoutine.id,
+        routineTitle: targetRoutine.title,
+        week: progress.currentWeek,
+        startedAt: startedAtRef.current,
+        wasGentleFallback: gentle,
+        nowMs: now,
+      });
+      if (!snap) return;
+      lastSnapshotSavedAtRef.current = now;
+      saveActiveSession(snap).catch(() => {});
+    },
+    [activeRoutineId, wasGentleFallback, progress.currentWeek]
+  );
 
-  // Keep screen awake throughout active workout and rest timers
+  const dispatchEvents = useCallback((events: TimerEvent[]) => {
+    const { chimes, voice, haptics } = audioFlagsRef.current;
+    for (const ev of events) {
+      if (ev.type === 'COUNTDOWN_TICK') {
+        playChime('tick', chimes).catch(() => {});
+        triggerHaptic('light', haptics).catch(() => {});
+      } else if (ev.type === 'SIDE_SWITCH_START') {
+        triggerHaptic('medium', haptics).catch(() => {});
+        playChimeThenSpeak('switch_side', 'Switch sides.', chimes, voice);
+      } else if (ev.type === 'REST_START') {
+        triggerHaptic('medium', haptics).catch(() => {});
+        playChimeThenSpeak(
+          'rest_start',
+          `Rest ${ev.durationSec} seconds. Next: ${ev.nextItem.exercise.shortName}.`,
+          chimes,
+          voice
+        );
+      } else if (ev.type === 'EXERCISE_START') {
+        triggerHaptic('light', haptics).catch(() => {});
+        const sideCue =
+          ev.item.side === 'left'
+            ? 'Left side.'
+            : ev.item.side === 'right'
+            ? 'Right side.'
+            : '';
+        playChimeThenSpeak('inhale', `${ev.item.exercise.shortName}. ${sideCue}`, chimes, voice);
+      } else if (ev.type === 'COMPLETED') {
+        triggerHaptic('success', haptics).catch(() => {});
+        playChimeThenSpeak(
+          'complete',
+          'Session complete. Great work softening and resetting today.',
+          chimes,
+          voice
+        );
+      }
+    }
+  }, []);
+
+  // Speak pre-roll intro once on fresh launch
   useEffect(() => {
-    activateKeepAwakeAsync(WAKE_TAG).catch(() => {});
+    const first = timerRef.current.queue[0];
+    if (!first || initialSnapshotRef.current) return;
+    if (timerRef.current.stage === 'pre_roll') {
+      const { chimes, voice } = audioFlagsRef.current;
+      playChimeThenSpeak(
+        'rest_start',
+        `Get into position for ${first.exercise.shortName}. Starting in 3 seconds.`,
+        chimes,
+        voice
+      );
+    }
+    persistSnapshot(timerRef.current, activeRoutineId, wasGentleFallback, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Wake lock ONLY while workout is actively running (not paused or completed)
+  const shouldKeepAwake = timer.stage !== 'completed' && !timer.isPaused;
+  useEffect(() => {
+    if (shouldKeepAwake) {
+      activateKeepAwakeAsync(WAKE_TAG).catch(() => {});
+    } else {
+      deactivateKeepAwake(WAKE_TAG).catch(() => {});
+    }
+    return () => {
+      deactivateKeepAwake(WAKE_TAG).catch(() => {});
+    };
+  }, [shouldKeepAwake]);
+
+  // Clean up audio & wake lock on unmount
+  useEffect(() => {
     return () => {
       deactivateKeepAwake(WAKE_TAG).catch(() => {});
       stopSpeech();
       unloadChimes().catch(() => {});
+      refreshActiveSession().catch(() => {});
     };
-  }, []);
+  }, [refreshActiveSession]);
 
-  const currentItem = timer.queue[timer.currentIndex];
-  const nextItem = timer.queue[timer.currentIndex + 1];
-
-  const chimesOn = settings.chimesEnabled && !audioMuted;
-  const voiceOn = settings.voiceCuesEnabled && !audioMuted;
-  const hapticsOn = settings.hapticsEnabled && !audioMuted;
-
-  // Initial voice cue on start
-  useEffect(() => {
-    if (currentItem && timer.stage === 'active' && timer.elapsedActiveSec === 0) {
-      speakCue(
-        `${currentItem.exercise.shortName}. ${currentItem.side === 'left' ? 'Left side.' : ''}`,
-        voiceOn
-      );
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeRoutineId]);
-
-  // Main 1-second timer tick loop (dispatches audio/haptic/voice side effects outside state updater)
+  // Drift-free wall-clock timer tick loop (polls at 100ms, computes from segmentEndAtMs - Date.now())
   useEffect(() => {
     if (timer.isPaused || timer.stage === 'completed') return;
     const handle = setInterval(() => {
-      const { state: next, events } = tickTimerState(timerRef.current);
+      const prevStage = timerRef.current.stage;
+      const prevIdx = timerRef.current.currentIndex;
+      const { state: next, events } = advanceTimerTo(timerRef.current, Date.now());
       timerRef.current = next;
       setTimer(next);
-      for (const ev of events) {
-        if (ev.type === 'COUNTDOWN_TICK') {
-          playChime('tick', chimesOn);
-          triggerHaptic('light', hapticsOn);
-        } else if (ev.type === 'SIDE_SWITCH_START') {
-          playChime('switch_side', chimesOn);
-          triggerHaptic('medium', hapticsOn);
-          speakCue('Switch sides', voiceOn);
-        } else if (ev.type === 'REST_START') {
-          playChime('rest_start', chimesOn);
-          triggerHaptic('medium', hapticsOn);
-          speakCue(`Rest ${ev.durationSec} seconds. Next: ${ev.nextItem.exercise.shortName}`, voiceOn);
-        } else if (ev.type === 'EXERCISE_START') {
-          playChime('inhale', chimesOn);
-          triggerHaptic('light', hapticsOn);
-          const sideCue =
-            ev.item.side === 'left'
-              ? 'Left side.'
-              : ev.item.side === 'right'
-              ? 'Right side.'
-              : '';
-          speakCue(`${ev.item.exercise.shortName}. ${sideCue}`, voiceOn);
-        } else if (ev.type === 'COMPLETED') {
-          playChime('complete', chimesOn);
-          triggerHaptic('success', hapticsOn);
-          speakCue('Session complete. Great work softening and resetting today.', voiceOn);
+      if (events.length > 0) {
+        dispatchEvents(events);
+      }
+      if (next.stage !== 'completed') {
+        const stageChanged = prevStage !== next.stage || prevIdx !== next.currentIndex;
+        persistSnapshot(next, activeRoutineId, wasGentleFallback, stageChanged);
+      }
+    }, 100);
+    return () => clearInterval(handle);
+  }, [timer.isPaused, timer.stage, dispatchEvents, persistSnapshot, activeRoutineId, wasGentleFallback]);
+
+  // AppState listener: auto-pause & persist exact remaining ms when backgrounded/inactive
+  // (e.g., phone call or screen lock) so exercises never silently fast-forward while away.
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (appState) => {
+      const now = Date.now();
+      if (appState === 'background' || appState === 'inactive') {
+        stopSpeech();
+        if (!timerRef.current.isPaused && timerRef.current.stage !== 'completed') {
+          const paused = pauseTimer(timerRef.current, now);
+          timerRef.current = paused;
+          setTimer(paused);
+          persistSnapshot(paused, activeRoutineId, wasGentleFallback, true);
+        } else {
+          persistSnapshot(timerRef.current, activeRoutineId, wasGentleFallback, true);
+        }
+      } else if (appState === 'active') {
+        if (!timerRef.current.isPaused && timerRef.current.stage !== 'completed') {
+          const { state: next, events } = advanceTimerTo(timerRef.current, now);
+          timerRef.current = next;
+          setTimer(next);
+          if (events.length > 0) {
+            dispatchEvents(events);
+          }
+          if (next.stage !== 'completed') {
+            persistSnapshot(next, activeRoutineId, wasGentleFallback, true);
+          }
         }
       }
-    }, 1000);
-    return () => clearInterval(handle);
-  }, [timer.isPaused, timer.stage, chimesOn, voiceOn, hapticsOn]);
+    });
+    return () => sub.remove();
+  }, [persistSnapshot, activeRoutineId, wasGentleFallback, dispatchEvents]);
+
+  const confirmExitSession = useCallback(
+    (onConfirm?: () => void) => {
+      Alert.alert(
+        'End Session?',
+        'You can save your spot to resume later, or discard this session.',
+        [
+          { text: 'Keep Going', style: 'cancel' },
+          {
+            text: 'Save & Pause',
+            onPress: async () => {
+              const paused = pauseTimer(timerRef.current, Date.now());
+              timerRef.current = paused;
+              persistSnapshot(paused, activeRoutineId, wasGentleFallback, true);
+              await refreshActiveSession();
+              allowExitRef.current = true;
+              if (onConfirm) onConfirm();
+              else navigation.goBack();
+            },
+          },
+          {
+            text: 'Discard',
+            style: 'destructive',
+            onPress: async () => {
+              await clearActiveSession().catch(() => {});
+              await refreshActiveSession();
+              allowExitRef.current = true;
+              if (onConfirm) onConfirm();
+              else navigation.goBack();
+            },
+          },
+        ]
+      );
+    },
+    [activeRoutineId, wasGentleFallback, persistSnapshot, refreshActiveSession, navigation]
+  );
+
+  // Intercept Android hardware back button during active sessions
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (timerRef.current.stage === 'completed' || allowExitRef.current) {
+        return false;
+      }
+      confirmExitSession();
+      return true;
+    });
+    return () => sub.remove();
+  }, [confirmExitSession]);
+
+  // Intercept swipe/gesture back navigation cleanly via React Navigation beforeRemove
+  useEffect(() => {
+    const unsubscribe = navigation.addListener('beforeRemove', (e) => {
+      if (timerRef.current.stage === 'completed' || allowExitRef.current) {
+        return;
+      }
+      e.preventDefault();
+      confirmExitSession(() => navigation.dispatch(e.data.action));
+    });
+    return unsubscribe;
+  }, [navigation, confirmExitSession]);
+
+  const currentItem = timer.queue[timer.currentIndex];
+  const nextItem = timer.queue[timer.currentIndex + 1];
 
   // Honor user's custom breath cadence on hold/breathing exercises; keep rep-synced ratios intact
   const isHoldExercise = currentItem?.exercise.animationMode === 'hold';
@@ -158,23 +359,29 @@ export const WorkoutPlayerScreen: React.FC = () => {
   const exhaleSec = isHoldExercise
     ? settings.breathExhaleSec
     : currentItem?.exercise.breathPattern.exhaleSec ?? settings.breathExhaleSec;
-  const breath = getBreathPhase(timer.elapsedActiveSec, inhaleSec, exhaleSec);
+  const breath = getBreathPhase(timer.breathElapsedMs / 1000, inhaleSec, exhaleSec);
 
   useEffect(() => {
     if (timer.stage !== 'active' || timer.isPaused) return;
     if (lastBreathPhaseRef.current && lastBreathPhaseRef.current !== breath.phase) {
       if (currentItem?.exercise.id === 'diaphragmatic-breathing') {
-        playChime(breath.phase === 'inhale' ? 'inhale' : 'exhale', chimesOn);
-        triggerHaptic('light', hapticsOn);
+        const { chimes, haptics } = audioFlagsRef.current;
+        playChime(breath.phase === 'inhale' ? 'inhale' : 'exhale', chimes).catch(() => {});
+        triggerHaptic('light', haptics).catch(() => {});
       }
     }
     lastBreathPhaseRef.current = breath.phase;
-  }, [breath.phase, timer.stage, timer.isPaused, currentItem?.exercise.id, chimesOn, hapticsOn]);
+  }, [breath.phase, timer.stage, timer.isPaused, currentItem?.exercise.id]);
 
-  // Persist workout log automatically on completion
+  // Persist workout log automatically and clear crash-recovery snapshot on completion
   useEffect(() => {
     if (timer.stage !== 'completed' || hasSaved || timer.queue.length === 0) return;
     setHasSaved(true);
+    allowExitRef.current = true;
+    clearActiveSession()
+      .then(() => refreshActiveSession())
+      .catch(() => {});
+
     const uniqueCompletedSteps = new Set(timer.queue.map((q) => q.stepIndex)).size;
     recordWorkout({
       date: today,
@@ -191,18 +398,98 @@ export const WorkoutPlayerScreen: React.FC = () => {
       painAfter: null,
       notes: wasGentleFallback ? 'Switched to Gentle Mode during session' : '',
     }).catch(() => {});
-  }, [timer.stage, hasSaved, timer.queue, timer.totalElapsedSec, recordWorkout, today, routine, progress, wasGentleFallback]);
+  }, [
+    timer.stage,
+    hasSaved,
+    timer.queue,
+    timer.totalElapsedSec,
+    recordWorkout,
+    today,
+    routine,
+    progress,
+    wasGentleFallback,
+    refreshActiveSession,
+  ]);
 
   const handleClose = useCallback(() => {
-    if (timer.stage === 'completed') {
+    if (timerRef.current.stage === 'completed') {
+      allowExitRef.current = true;
       navigation.goBack();
       return;
     }
-    Alert.alert('End Session?', 'Your current progress won’t be logged if you leave early.', [
-      { text: 'Keep Going', style: 'cancel' },
-      { text: 'Exit', style: 'destructive', onPress: () => navigation.goBack() },
-    ]);
-  }, [timer.stage, navigation]);
+    confirmExitSession();
+  }, [navigation, confirmExitSession]);
+
+  const handleTogglePause = () => {
+    const now = Date.now();
+    if (timerRef.current.isPaused) {
+      const resumed = resumeTimer(timerRef.current, now);
+      timerRef.current = resumed;
+      setTimer(resumed);
+      persistSnapshot(resumed, activeRoutineId, wasGentleFallback, true);
+    } else {
+      stopSpeech();
+      const paused = pauseTimer(timerRef.current, now);
+      timerRef.current = paused;
+      setTimer(paused);
+      persistSnapshot(paused, activeRoutineId, wasGentleFallback, true);
+    }
+  };
+
+  const handleSkipRestOrPreRoll = () => {
+    const next = skipRestOrSwitch(timerRef.current, Date.now());
+    timerRef.current = next;
+    setTimer(next);
+    lastBreathPhaseRef.current = null;
+    const item = next.queue[next.currentIndex];
+    if (next.stage === 'active' && item) {
+      dispatchEvents([{ type: 'EXERCISE_START', item }]);
+      persistSnapshot(next, activeRoutineId, wasGentleFallback, true);
+    } else if (next.stage === 'completed') {
+      dispatchEvents([{ type: 'COMPLETED' }]);
+    }
+  };
+
+  const handleAddRest = (deltaSec: number) => {
+    const next = addRestSeconds(timerRef.current, deltaSec, Date.now());
+    timerRef.current = next;
+    setTimer(next);
+    persistSnapshot(next, activeRoutineId, wasGentleFallback, true);
+  };
+
+  const handleJump = (nextIndex: number) => {
+    const next = jumpToQueueIndex(timerRef.current, nextIndex, Date.now());
+    timerRef.current = next;
+    setTimer(next);
+    lastBreathPhaseRef.current = null;
+    const item = next.queue[next.currentIndex];
+    if (item) {
+      dispatchEvents([{ type: 'EXERCISE_START', item }]);
+      persistSnapshot(next, activeRoutineId, wasGentleFallback, true);
+    }
+  };
+
+  const handleSkipForward = () => {
+    if (timerRef.current.stage === 'pre_roll') {
+      handleSkipRestOrPreRoll();
+      return;
+    }
+    if (timerRef.current.currentIndex >= timerRef.current.queue.length - 1) {
+      const finished: TimerState = {
+        ...timerRef.current,
+        stage: 'completed',
+        remainingSec: 0,
+        remainingMs: 0,
+        segmentEndAtMs: null,
+        isPaused: true,
+      };
+      timerRef.current = finished;
+      setTimer(finished);
+      dispatchEvents([{ type: 'COMPLETED' }]);
+    } else {
+      handleJump(timerRef.current.currentIndex + 1);
+    }
+  };
 
   const handleSwitchToGentle = () => {
     Alert.alert(
@@ -213,11 +500,27 @@ export const WorkoutPlayerScreen: React.FC = () => {
         {
           text: 'Switch to Gentle Mode',
           onPress: () => {
+            const gentleQueue = buildQueueForRoutine('gentle-fallback');
+            const freshState = createInitialTimerState(gentleQueue, {
+              withPreRoll: true,
+              preRollSec: PRE_ROLL_DURATION_SEC,
+              nowMs: Date.now(),
+            });
+            startedAtRef.current = new Date().toISOString();
+            lastBreathPhaseRef.current = null;
+            timerRef.current = freshState;
             setWasGentleFallback(true);
             setHasSaved(false);
-            startedAtRef.current = new Date().toISOString();
             setActiveRoutineId('gentle-fallback');
-            speakCue('Switching to gentle recovery mode. Take a slow breath.', voiceOn);
+            setTimer(freshState);
+            persistSnapshot(freshState, 'gentle-fallback', true, true);
+            const { chimes, voice } = audioFlagsRef.current;
+            playChimeThenSpeak(
+              'rest_start',
+              'Switching to gentle recovery mode. Take a slow breath.',
+              chimes,
+              voice
+            );
           },
         },
       ]
@@ -226,6 +529,7 @@ export const WorkoutPlayerScreen: React.FC = () => {
 
   // COMPLETED SCREEN
   if (timer.stage === 'completed') {
+    const completedLabel = `${routine.title} (${formatTimeMMSS(timer.totalElapsedSec)})`;
     return (
       <SafeAreaView edges={['top', 'bottom']} style={[styles.safe, { backgroundColor: theme.colors.background }]}>
         <View style={styles.completeWrap}>
@@ -239,16 +543,17 @@ export const WorkoutPlayerScreen: React.FC = () => {
           <Card tone="soft" style={styles.completeCard}>
             <Text style={[styles.completeNote, { color: theme.colors.text }]}>
               Take a quiet 10-second moment to notice whether your jaw, glutes, and pelvic floor
-              feel softer right now. Logging your symptoms helps PelviFlow keep your progression
-              safe.
+              feel softer right now. We’ve pre-filled today’s quick check-in with this routine so
+              logging takes under 15 seconds.
             </Text>
           </Card>
           <AppButton
-            label="Log Daily Check-In (30s)"
+            label="Quick Post-Workout Check-In (15s)"
             size="lg"
             onPress={() => {
+              allowExitRef.current = true;
               navigation.goBack();
-              setTimeout(() => openCheckInModal(), 250);
+              setTimeout(() => openCheckInModal(completedLabel), 250);
             }}
             style={{ width: '100%', marginBottom: 12 }}
           />
@@ -256,7 +561,10 @@ export const WorkoutPlayerScreen: React.FC = () => {
             label="Done"
             variant="secondary"
             size="lg"
-            onPress={() => navigation.goBack()}
+            onPress={() => {
+              allowExitRef.current = true;
+              navigation.goBack();
+            }}
             style={{ width: '100%' }}
           />
         </View>
@@ -269,18 +577,29 @@ export const WorkoutPlayerScreen: React.FC = () => {
       <SafeAreaView edges={['top', 'bottom']} style={[styles.safe, { backgroundColor: theme.colors.background }]}>
         <View style={styles.completeWrap}>
           <Text style={[styles.completeTitle, { color: theme.colors.text }]}>No Exercises</Text>
-          <AppButton label="Back" onPress={() => navigation.goBack()} />
+          <AppButton
+            label="Back"
+            onPress={() => {
+              allowExitRef.current = true;
+              navigation.goBack();
+            }}
+          />
         </View>
       </SafeAreaView>
     );
   }
 
+  const isPreRoll = timer.stage === 'pre_roll';
   const isRest = timer.stage === 'rest' || timer.stage === 'switch_sides';
-  const overallFraction = (timer.currentIndex + 1) / Math.max(1, timer.queue.length);
+  const overallFraction = (timer.currentIndex + (isPreRoll ? 0 : 1)) / Math.max(1, timer.queue.length);
   const repInfo =
     currentItem.mode === 'reps' ? getRepState(currentItem, timer.remainingSec) : null;
 
   const restTargetItem = nextItem ?? currentItem;
+  const restRingTotal =
+    timer.stage === 'switch_sides'
+      ? Math.max(SIDE_SWITCH_DURATION_SEC, Math.round(timer.segmentDurationMs / 1000))
+      : Math.max(timer.remainingSec, Math.round(timer.segmentDurationMs / 1000));
 
   return (
     <SafeAreaView edges={['top', 'bottom']} style={[styles.safe, { backgroundColor: theme.colors.background }]}>
@@ -291,10 +610,14 @@ export const WorkoutPlayerScreen: React.FC = () => {
         </Pressable>
         <View style={styles.topCenter}>
           <Text style={[styles.topStep, { color: theme.colors.textMuted }]}>
-            EXERCISE {currentItem.stepIndex + 1} OF {currentItem.totalSteps}
+            {isPreRoll
+              ? 'GET INTO POSITION'
+              : `EXERCISE ${currentItem.stepIndex + 1} OF ${currentItem.totalSteps}`}
           </Text>
           <Text style={[styles.topTitle, { color: theme.colors.text }]} numberOfLines={1}>
-            {isRest
+            {isPreRoll
+              ? currentItem.exercise.shortName
+              : isRest
               ? timer.stage === 'switch_sides'
                 ? 'Switch Sides'
                 : 'Rest & Settle'
@@ -324,7 +647,46 @@ export const WorkoutPlayerScreen: React.FC = () => {
       </View>
 
       <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
-        {isRest ? (
+        {isPreRoll ? (
+          /* ===================== 3-SECOND PRE-ROLL OVERLAY ===================== */
+          <View style={styles.restContainer}>
+            <Badge label="SET PHONE DOWN & SETTLE IN" tone="sage" />
+            <Text style={[styles.restHeading, { color: theme.colors.text }]}>
+              Get Into Position
+            </Text>
+            <View style={{ marginVertical: 14 }}>
+              <CircularTimer
+                remainingSec={timer.remainingSec}
+                totalSec={PRE_ROLL_DURATION_SEC}
+                size={156}
+                accentColor={theme.colors.primary}
+                subtitle={timer.isPaused ? 'PAUSED' : 'READY IN'}
+              />
+            </View>
+            <Text style={[styles.previewLabel, { color: theme.colors.textMuted }]}>
+              FIRST UP • {currentItem.exercise.shortName.toUpperCase()}
+              {currentItem.side === 'left' ? ' • LEFT SIDE' : ''}
+            </Text>
+            <ExerciseAnimator
+              poseId={currentItem.exercise.id}
+              side={currentItem.side}
+              isPlaying={!timer.isPaused}
+              inhaleSec={inhaleSec}
+              exhaleSec={exhaleSec}
+              repCycleSec={currentItem.repCycleSec}
+              repPhaseSplit={currentItem.exercise.repPhaseSplit}
+              animationMode={currentItem.exercise.animationMode}
+              height={186}
+              compact
+            />
+            <AppButton
+              label="Start Now"
+              variant="secondary"
+              onPress={handleSkipRestOrPreRoll}
+              style={{ width: '100%', marginTop: 14 }}
+            />
+          </View>
+        ) : isRest ? (
           /* ===================== REST / SWITCH-SIDES OVERLAY ===================== */
           <View style={styles.restContainer}>
             <Badge
@@ -344,14 +706,10 @@ export const WorkoutPlayerScreen: React.FC = () => {
             <View style={{ marginVertical: 14 }}>
               <CircularTimer
                 remainingSec={timer.remainingSec}
-                totalSec={
-                  timer.stage === 'switch_sides'
-                    ? 5
-                    : Math.max(timer.remainingSec, currentItem.restAfterSec)
-                }
+                totalSec={restRingTotal}
                 size={156}
                 accentColor={theme.colors.accent}
-                subtitle={timer.stage === 'switch_sides' ? 'SWITCH' : 'REST'}
+                subtitle={timer.isPaused ? 'PAUSED' : timer.stage === 'switch_sides' ? 'SWITCH' : 'REST'}
               />
             </View>
 
@@ -388,13 +746,13 @@ export const WorkoutPlayerScreen: React.FC = () => {
               <AppButton
                 label="+15s"
                 variant="secondary"
-                onPress={() => setTimer((prev) => addRestSeconds(prev, 15))}
+                onPress={() => handleAddRest(15)}
                 style={{ flex: 1 }}
               />
               <AppButton
                 label="Skip Rest"
                 variant="primary"
-                onPress={() => setTimer((prev) => skipRestOrSwitch(prev))}
+                onPress={handleSkipRestOrPreRoll}
                 style={{ flex: 1 }}
               />
             </View>
@@ -445,7 +803,13 @@ export const WorkoutPlayerScreen: React.FC = () => {
                 remainingSec={timer.remainingSec}
                 totalSec={currentItem.targetDurationSec}
                 size={146}
-                subtitle={timer.isPaused ? 'PAUSED' : currentItem.mode === 'reps' ? `REP ${repInfo?.currentRep ?? 1}/${repInfo?.totalReps ?? 1}` : 'HOLD'}
+                subtitle={
+                  timer.isPaused
+                    ? 'PAUSED'
+                    : currentItem.mode === 'reps'
+                    ? `REP ${repInfo?.currentRep ?? 1}/${repInfo?.totalReps ?? 1}`
+                    : 'HOLD'
+                }
               />
               <View style={styles.cueCol}>
                 <Text style={[styles.cueHeading, { color: theme.colors.textMuted }]}>KEY CUE</Text>
@@ -469,14 +833,14 @@ export const WorkoutPlayerScreen: React.FC = () => {
         {/* Controls Bar */}
         <View style={styles.controlsRow}>
           <Pressable
-            onPress={() => setTimer((prev) => jumpToQueueIndex(prev, prev.currentIndex - 1))}
-            disabled={timer.currentIndex === 0}
+            onPress={() => handleJump(timer.currentIndex - 1)}
+            disabled={timer.currentIndex === 0 || isPreRoll}
             style={[
               styles.ctrlBtn,
               {
                 backgroundColor: theme.colors.surface,
                 borderColor: theme.colors.border,
-                opacity: timer.currentIndex === 0 ? 0.35 : 1,
+                opacity: timer.currentIndex === 0 || isPreRoll ? 0.35 : 1,
               },
             ]}
           >
@@ -484,7 +848,7 @@ export const WorkoutPlayerScreen: React.FC = () => {
           </Pressable>
 
           <Pressable
-            onPress={() => setTimer((prev) => ({ ...prev, isPaused: !prev.isPaused }))}
+            onPress={handleTogglePause}
             style={[styles.playPauseBtn, { backgroundColor: theme.colors.primary }]}
           >
             <Ionicons
@@ -495,13 +859,7 @@ export const WorkoutPlayerScreen: React.FC = () => {
           </Pressable>
 
           <Pressable
-            onPress={() => {
-              if (timer.currentIndex >= timer.queue.length - 1) {
-                setTimer((prev) => ({ ...prev, stage: 'completed', remainingSec: 0, isPaused: true }));
-              } else {
-                setTimer((prev) => jumpToQueueIndex(prev, prev.currentIndex + 1));
-              }
-            }}
+            onPress={handleSkipForward}
             style={[
               styles.ctrlBtn,
               { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
